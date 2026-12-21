@@ -1452,29 +1452,44 @@
     }
   }
 
-  // 渲染当前项目的 Git 未提交改动：无 Git 仓库且 Continue 已展示交付物时自动收起，彻底消除重复文件列表
+  // 渲染当前项目的文件变更（覆盖代码、文档、PPT、表格、PDF、文案与图像；非 Git 目录也能展示近期本地编辑）
+  let gitRadarExpanded = false;
+  let gitRadarCategory = "all";
+  let lastGitRadarBoard = null;
+
   function renderGitRadarPanel(board) {
     if (!gitRadarPanel) return;
+    lastGitRadarBoard = board;
     gitRadarPanel.innerHTML = "";
 
     const radar = board?.gitRadar || {};
+    const hasLocalFiles = Array.isArray(radar.localFiles) && radar.localFiles.length > 0;
     const hasResumeCards = Array.isArray(board?.resumeCards) && board.resumeCards.length > 0;
-    if (radar.hasGit === false && hasResumeCards) {
+    if (radar.hasGit === false && !hasLocalFiles && hasResumeCards) {
       gitRadarPanel.hidden = true;
       return;
     }
     gitRadarPanel.hidden = false;
     const proj = board?.focusedProject || {};
-    const files = Array.isArray(radar.files) ? radar.files : [];
+    const isGit = radar.hasGit !== false;
+    const files = isGit
+      ? (Array.isArray(radar.files) ? radar.files : [])
+      : (hasLocalFiles ? radar.localFiles : []);
     const worktrees = Array.isArray(radar.worktrees) ? radar.worktrees : [];
     const totalAdd = Number(radar.totalAdded) || 0;
     const totalDel = Number(radar.totalDeleted) || 0;
-    const dirtyCount = Number(radar.dirtyCount) || 0;
+    const dirtyCount = isGit ? (Number(radar.dirtyCount) || 0) : files.length;
 
     const hdr = appendElement(gitRadarPanel, "div", "changes-header");
-    appendElement(hdr, "span", "mc-sec-title", uiText("Changes", "\u4ee3\u7801\u53d8\u66f4"));
+    appendElement(
+      hdr,
+      "span",
+      "mc-sec-title",
+      isGit ? uiText("Changes", "\u6587\u4ef6\u53d8\u66f4") : uiText("Recent Edits", "\u8fd1\u671f\u7f16\u8f91")
+    );
     if (radar.branch) appendElement(hdr, "span", "sch-branch", "⎇ " + radar.branch);
-    if (radar.hasGit !== false) {
+    else if (!isGit && hasLocalFiles) appendElement(hdr, "span", "sch-branch", uiText("Local Folder", "\u672c\u5730\u76ee\u5f55"));
+    if (isGit || hasLocalFiles) {
       const totals = appendElement(hdr, "div", "changes-totals");
       if (totalAdd > 0) appendElement(totals, "span", "vp-delta-add", "+" + totalAdd);
       if (totalDel > 0) appendElement(totals, "span", "vp-delta-del", "-" + totalDel);
@@ -1510,12 +1525,54 @@
       body.appendChild(wtBar);
     }
 
-    if (dirtyCount > 0 && files.length > 0) {
-      const maxFileDelta = Math.max(1, ...files.map((f) => (f.added || 0) + (f.deleted || 0)));
+    // 多文件类别筛选条（仅当同时包含文档/PPT/代码等 2 种以上类别时展示）
+    const catCounts = { all: files.length, doc: 0, deck: 0, code: 0, media: 0 };
+    for (const f of files) {
+      const c = f.category || "code";
+      if (catCounts[c] !== undefined) catCounts[c]++;
+    }
+    const activeCats = ["doc", "deck", "code", "media"].filter((k) => catCounts[k] > 0);
+    if (gitRadarCategory !== "all" && !catCounts[gitRadarCategory]) {
+      gitRadarCategory = "all";
+    }
+    if (activeCats.length > 1) {
+      const catBar = document.createElement("div");
+      catBar.className = "radar-cat-bar";
+      const catLabels = {
+        all: uiText("All", "\u5168\u90e8"),
+        doc: uiText("Docs", "\u6587\u6863\u00b7\u6587\u6848"),
+        deck: uiText("Decks", "PPT\u00b7\u8868\u683c"),
+        code: uiText("Code", "\u4ee3\u7801"),
+        media: uiText("Media", "\u56fe\u50cf"),
+      };
+      for (const k of ["all", ...activeCats]) {
+        const btn = appendElement(
+          catBar,
+          "button",
+          `radar-cat-btn${gitRadarCategory === k ? " is-active" : ""}`,
+          `${catLabels[k]} ${catCounts[k]}`
+        );
+        btn.type = "button";
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          gitRadarCategory = k;
+          renderGitRadarPanel(lastGitRadarBoard);
+        });
+      }
+      body.appendChild(catBar);
+    }
+
+    const filteredFiles = gitRadarCategory === "all"
+      ? files
+      : files.filter((f) => (f.category || "code") === gitRadarCategory);
+
+    if (dirtyCount > 0 && filteredFiles.length > 0) {
+      const maxFileDelta = Math.max(1, ...filteredFiles.map((f) => (f.added || 0) + (f.deleted || 0)));
       const list = document.createElement("div");
       list.className = "radar-rows";
+      const showLimit = gitRadarExpanded ? filteredFiles.length : 7;
 
-      for (const f of files.slice(0, 7)) {
+      for (const f of filteredFiles.slice(0, showLimit)) {
         const fAdd = f.added || 0;
         const fDel = f.deleted || 0;
         const addW = Math.round((fAdd / maxFileDelta) * 100);
@@ -1527,8 +1584,11 @@
           .filter(Boolean)
           .join(" ");
 
-        const code = String(f.code || "M");
+        const code = String(f.code || (isGit ? "M" : "E"));
         appendElement(row, "span", "rr-code code-" + code.replace(/[^A-Z]/gi, "U"), code);
+        if (f.formatBadge) {
+          appendElement(row, "span", `rr-fmt cat-${f.category || "code"}`, f.formatBadge);
+        }
         const mainBtn = appendElement(row, "button", "rr-main");
         mainBtn.dataset.tip = tipText;
         mainBtn.dataset.tipAlways = "1";
@@ -1539,56 +1599,73 @@
         const nums = appendElement(meter, "span", "rr-nums");
         if (fAdd > 0) appendElement(nums, "em", "add", "+" + fAdd);
         if (fDel > 0) appendElement(nums, "em", "del", "-" + fDel);
-        const track = appendElement(meter, "span", "rr-bar-track");
-        appendElement(track, "span", "rr-bar-add").style.width = `${Math.max(fAdd > 0 ? 10 : 0, addW)}%`;
-        appendElement(track, "span", "rr-bar-del").style.width = `${Math.max(fDel > 0 ? 10 : 0, delW)}%`;
+        if (fAdd > 0 || fDel > 0) {
+          const track = appendElement(meter, "span", "rr-bar-track");
+          appendElement(track, "span", "rr-bar-add").style.width = `${Math.max(fAdd > 0 ? 10 : 0, addW)}%`;
+          appendElement(track, "span", "rr-bar-del").style.width = `${Math.max(fDel > 0 ? 10 : 0, delW)}%`;
+        }
         const actions = appendElement(row, "div", "rr-acts");
-        actions.innerHTML = '<button class="rr-btn" data-act="diff" data-tip="Git Diff" data-tip-always="1">Diff</button>' +
-          '<button class="rr-btn ai" data-act="review" data-tip="AI Diff Review" data-tip-always="1">' + ICONS.sparkle + '</button>';
+        actions.innerHTML =
+          `<button class="rr-btn" data-act="diff" data-tip="${uiText("View Changes", "\u67e5\u770b\u6539\u4e86\u54ea\u513f")}" data-tip-always="1">Diff</button>` +
+          `<button class="rr-btn" data-act="open" data-tip="${uiText("Open File", "\u6253\u5f00\u539f\u6587\u4ef6")}" data-tip-always="1">\u2197</button>` +
+          '<button class="rr-btn ai" data-act="review" data-tip="AI Diff Review" data-tip-always="1">' + ICONS.sparkle + "</button>";
         bindFileDragSource(mainBtn, f.path);
         mainBtn.addEventListener("click", () => {
-          if (isDirectReaderDocument(f.path)) {
-            vscode.postMessage({ type: "openFile", filePath: f.path });
-          } else {
-            vscode.postMessage({
-              type: "openFileDiff",
-              filePath: f.path,
-              gitStatus: f.code || "M",
-              repoRoot: f.repoRoot || radar.repoRoot || proj.path || "",
-            });
-          }
+          vscode.postMessage({
+            type: "openFileDiff",
+            filePath: f.path,
+            gitStatus: code,
+            repoRoot: f.repoRoot || radar.repoRoot || proj.path || "",
+          });
         });
         row.querySelector('[data-act="diff"]').addEventListener("click", (e) => {
           e.stopPropagation();
           vscode.postMessage({
             type: "openFileDiff",
             filePath: f.path,
-            gitStatus: f.code || "M",
+            gitStatus: code,
             repoRoot: f.repoRoot || radar.repoRoot || proj.path || "",
           });
+        });
+        row.querySelector('[data-act="open"]').addEventListener("click", (e) => {
+          e.stopPropagation();
+          vscode.postMessage({ type: "openFile", filePath: f.path });
         });
         row.querySelector('[data-act="review"]').addEventListener("click", (e) => {
           e.stopPropagation();
           vscode.postMessage({
             type: "reviewFileDiff",
             filePath: f.path,
+            gitStatus: code,
           });
         });
         list.appendChild(row);
       }
 
       body.appendChild(list);
-      if (dirtyCount > 7) {
-        const more = document.createElement("div");
-        more.className = "radar-more-note";
-        more.textContent = `+${dirtyCount - 7} more`;
+      const hiddenRemain = filteredFiles.length - showLimit;
+      const totalMore = isGit && gitRadarCategory === "all" && !gitRadarExpanded
+        ? Math.max(hiddenRemain, dirtyCount - showLimit)
+        : hiddenRemain;
+      if (totalMore > 0 || (gitRadarExpanded && filteredFiles.length > 7)) {
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "radar-more-btn";
+        more.textContent = gitRadarExpanded
+          ? uiText("Show less", "\u6536\u8d77\u5217\u8868")
+          : `+${totalMore} more`;
+        more.addEventListener("click", (e) => {
+          e.stopPropagation();
+          gitRadarExpanded = !gitRadarExpanded;
+          renderGitRadarPanel(lastGitRadarBoard);
+        });
         body.appendChild(more);
       }
     } else {
       const cleanBox = document.createElement("div");
       cleanBox.className = "radar-clean-state";
       const empty = radar.hasGit !== false
-        ? uiText("No uncommitted changes.", "\u6682\u65e0\u672a\u63d0\u4ea4\u7684\u4ee3\u7801\u53d8\u66f4\u3002")
+        ? uiText("No uncommitted changes.", "\u6682\u65e0\u672a\u63d0\u4ea4\u7684\u6587\u4ef6\u53d8\u66f4\u3002")
         : proj.path
           ? uiText("Git changes are unavailable for this folder.", "\u8be5\u76ee\u5f55\u6682\u65e0 Git \u53d8\u66f4\u4fe1\u606f\u3002")
           : proj.id
@@ -1607,11 +1684,16 @@
         for (const rf of recentClean) {
           const rb = document.createElement("button");
           rb.className = "sc-file-chip";
-          rb.textContent = rf.name;
+          rb.textContent = rf.formatBadge ? `[${rf.formatBadge}] ${rf.name}` : rf.name;
           rb.dataset.tip = rf.path;
           bindFileDragSource(rb, rf.path);
           rb.addEventListener("click", () =>
-            vscode.postMessage({ type: "openFile", filePath: rf.path })
+            vscode.postMessage({
+              type: "openFileDiff",
+              filePath: rf.path,
+              gitStatus: "",
+              repoRoot: radar.repoRoot || proj.path || "",
+            })
           );
           strip.appendChild(rb);
         }

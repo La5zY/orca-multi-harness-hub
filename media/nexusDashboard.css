@@ -2674,6 +2674,85 @@ body[data-mode="nexus"] .deck-shell {
   color: var(--ed-faint);
 }
 
+.radar-cat-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.radar-cat-btn {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ed-rule-strong);
+  background: transparent;
+  color: var(--ed-muted);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: all 100ms ease;
+}
+.radar-cat-btn:hover {
+  color: var(--ed-ink);
+  border-color: rgba(136, 166, 240, 0.42);
+}
+.radar-cat-btn.is-active {
+  color: #cfe0ff;
+  background: rgba(136, 166, 240, 0.16);
+  border-color: rgba(136, 166, 240, 0.44);
+}
+:is(body.vscode-light, body.vscode-high-contrast-light) .radar-cat-btn.is-active {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.1);
+  border-color: rgba(37, 99, 235, 0.34);
+}
+
+.rr-fmt {
+  font-family: var(--font-mono);
+  font-size: 8.8px;
+  font-weight: 640;
+  padding: 1.5px 4.5px;
+  border-radius: 3.5px;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  background: rgba(136, 166, 240, 0.14);
+  color: #b4cdfa;
+}
+.rr-fmt.cat-deck { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+.rr-fmt.cat-doc { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
+.rr-fmt.cat-media { background: rgba(192, 132, 252, 0.16); color: #d8b4fe; }
+:is(body.vscode-light, body.vscode-high-contrast-light) .rr-fmt {
+  background: rgba(69, 104, 230, 0.1);
+  color: #2b49b6;
+}
+:is(body.vscode-light, body.vscode-high-contrast-light) .rr-fmt.cat-deck {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+:is(body.vscode-light, body.vscode-high-contrast-light) .rr-fmt.cat-doc {
+  background: rgba(5, 150, 105, 0.11);
+  color: #047857;
+}
+:is(body.vscode-light, body.vscode-high-contrast-light) .rr-fmt.cat-media {
+  background: rgba(126, 34, 206, 0.1);
+  color: #7e22ce;
+}
+
+.radar-more-btn {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ed-faint);
+  cursor: pointer;
+}
+.radar-more-btn:hover {
+  color: var(--ed-ink);
+}
+
 .radar-rows {
   display: flex;
   flex-direction: column;

@@ -1,0 +1,342 @@
+# Changelog
+
+All notable changes to **Multi-Harness Hub** are documented in this file.
+
+## [2.5.2] - 2026-12-21
+
+This release delivers the symbiotic **Orca Spatial Workbench** companion plugin (`La5zY/orca-multi-harness-hub`), full-stack cross-IDE synchronization (`VS Code ⇄ Orca`), dynamic Codex account entitlement discovery, and bilingual Marketplace documentation:
+
+- **Symbiotic Orca 3-Column Workbench & Marketplace Package (`manifestVersion: 2`)**: Couples unified Project -> Worktree -> Conversation trees (with 1:1 native Orca icons, 3D Pixel Prism wave, and pure luminous white folder toggle), in-session real-time Chain-of-Thought streaming, split-pane file/diff reader, right-sidebar `Workflow | Briefing` Agent Hub, collapsible Session Files Explorer drawer, duplex voice mode, and 0ms zero-restart teardown without modifying `Orca.app`.
+- **Dynamic Codex Entitlement Discovery & In-Place Multi-Vendor Relay**: Automatically discovers entitled models and service tiers from `~/.codex/models_cache.json` and `config.toml`, self-heals unsupported model slugs, retries rejected `-m` flags cleanly without leaving orphaned turns, and streams real-time Chain-of-Thought across Antigravity, Codex, and Claude Code.
+- **Chronological Companion Merge & Sub-Second Live CoT Reconciliation**: Interleaves native transcripts and in-place companion turns by monotonic causal timestamps with `O(1)` stat memoization and full signature-reconciled DOM updates.
+- **7D Continuity Mergers, Universal Semantic Diff & Zero-Conflict 42-Tool MCP**: Adds SHA-256 provenance-locked conversation/project mergers, pure-Node semantic diffing across `.pptx`/`.docx`/`.xlsx`/`.pdf`/code/CJK prose, consented disk AI ecosystem alignment, and unified standalone `~/.multi-harness-hub/bin/hubMcpServer.cjs` registration across VS Code and Orca.
+
+## [2.5.1] - 2026-12-16
+
+This update includes the 2.5.0 changes below. The 2.5.0 candidate was held before publication.
+
+- Live Room task assignments now send only task fields and an optional author. Local project paths and workflow metadata stay on the sender's machine when assigning a task.
+
+## [2.5.0] - 2026-12-16 (release candidate)
+
+- Open **Squad** in Nexus to assign project roles, bind conversations and save reusable presets. The workflow expands in place only when needed.
+- Hand work between Antigravity, Codex and Claude Code. Hub checks the destination and holds uncertain deliveries for review to prevent duplicate sends.
+- Enable the optional builder and reviewer loop and set a limit of 1–8 rounds (default 3). Changes to an approved artifact trigger another review. Final release always requires your approval.
+- Keep session activity indicators tied to running turns and follow verified project folder moves. Improve recovery after interrupted workflows and attachment drops.
+
+## [2.4.6] - 2026-12-13
+
+- Only running conversations and their projects show activity dots in Agent Sessions. Unread replies and requests for input remain in tooltips.
+- Follow verified project folder moves in local Codex sessions, including native resume, handoff and the local catalog. Retry after the writer releases its lock. Stop on conflicting folder identities.
+- Run native macOS UI tests only when VS Code is closed, so a test instance cannot leave the working editor marked as running in the background.
+
+## [2.4.5] - 2026-12-13
+
+- Keep running indicators pulsing during renames, selection changes and concurrent work. Reduced motion keeps them steady. Unread replies use a hollow circle and requests for input use a diamond.
+- Hover over a grouped conversation's indicator to see which members triggered it.
+- Detect new activity in older Codex threads when file notifications are missed. Ignore delayed completion or approval events from a different turn.
+
+## [2.4.4] - 2026-12-13
+
+- Keep Windows path separators intact when copying Antigravity file and folder references containing spaces.
+- Reopen the highlighted Agent Sessions conversation in its native Side Chat after a window reload. Background windows wait for focus. A new selection takes priority over a pending restore.
+- Keep merged conversations on their continuation target. Skip unavailable chats and never launch a terminal or desktop app during automatic restoration.
+
+## [2.4.3] - 2026-12-13
+
+- After grouping chats, show how many conversations joined and how many files moved. Open **View progress** for recent assistant replies, pinned decisions and the target Git snapshot. Git branches stay unchanged.
+- Keep progress accessible in **Memory**. Copy the short handoff only on request. Older groups can show recent reports even when the original move count is unknown.
+- Keep a quick click on a title after using a menu or progress button from triggering rename.
+
+## [2.4.2] - 2026-12-13
+
+- Prevent the standalone Conversations folder heading from flashing while Explorer restores a window. Keep the folder available for projectless chats. A real folder with the same name shows its heading when its files load or after two seconds.
+
+## [2.4.1] - 2026-12-13
+
+- Choose an agent directly in the sidebar action menu. Go back with the left arrow or Escape. Review instructions before sending.
+- Show one entry per enabled agent. The receiving client controls the model. Keep the current agent first for continuation and offer other agents first for handoff.
+- Stop if the selected agent becomes unavailable or Git cannot create the requested worktree. Cancelling a collaboration preserves pending standalone conversations.
+
+## [2.4.0] - 2026-12-13
+
+### Workflows with human checkpoints
+
+- Choose a lead and reviewer in Nexus or propose a dependency graph over MCP. Review the plan before running it in an open, trusted local project. Each project runs one step at a time.
+- Review each start and result, or authorize the read-only plan. Codex workspace edits always require separate approval and acceptance. Pause, retry, switch reviewers or request revisions without approving unfinished work.
+- See all tasks, including tasks beyond the first four. Unfinished prerequisites block completion. Only a confirmed provider quota error can trigger optional handoff to another approved assistant.
+
+### Files, attachments and navigation
+
+- Follow unambiguous Git renames in trusted workspace roots. Reconnect missing links manually. Keep newly linked files separate from historical outputs after a path is reused. Preview a second cross-project move with its current source.
+- Drag a batch or use Explorer multiselect. Hold Option or Alt over the Hub drop target to preview before attaching. Reject remote paths in local attachment commands. Keep clipboard contents when Antigravity accepts the entire batch.
+- Browse earlier turns by number, keyboard or wheel. Open the matching local transcript when a native scroll cannot be verified quickly. Avoid long chains of automatic key presses.
+- Honor empty worktree link settings. Environment files and Orca sharing now require opt-in. Reject duplicate slide IDs before a presentation is updated.
+
+## [2.3.0] - 2026-12-13
+
+### One shared folder per project
+
+- Expand the actual disk folder inside Agent Sessions. Opening a workspace or previewing a file leaves the project list unchanged. Use **Show or Add as Project…** to register a folder or find a file's project.
+- Click a linked folder on a conversation to open it in the system file manager. Only explicit links create these shortcuts inside projects. Edits inherited from other conversations stay in the history.
+- Preview selected outputs before moving conversations across projects. Confirm the destinations, skip shared or busy files and keep the originals if saving the new group fails.
+
+### More reliable handoffs
+
+- Keep Git review inside the selected project and respect separate worktrees. Resolve relative Codex edits from the thread's actual working directory.
+- Keep turn navigation, activity and Nexus tied to the right conversation. Count attachment-only turns once and exclude background notifications.
+- Report partial attachment delivery when the clipboard fails. Preserve native handling of file paths containing a number sign.
+- Keep explicit assistant preferences, check local workspace trust for configuration changes and use the installed extension index when registering the MCP server.
+- Refresh chats without refetching news. Release inactive folder watchers, avoid duplicate preview reloads and ignore late replies after a panel closes.
+
+## [2.2.1] - 2026-12-13
+
+- Choose projects once in Agent Sessions. Nexus follows that selection, keeps Memory and Terminal available, and gives the Git branch and change totals separate space in narrow layouts.
+- Distinguish projects, subprojects and folders with separate icons. Project files show the linked folder. Session files show the filtered working set, including single files. Hover for the path and file source.
+- Keep separate projects distinct when names or paths match. Manually linked reference files no longer count as edits or simultaneous work.
+- Use the same parent and session project IDs in the sidebar and MCP tools. Verify existing Codex thread assignments across restarts without rewriting the native database.
+- Remove a stale offline project from the list after confirmation. Hub checks for linked sessions, nested projects and folders that came back online before changing its registry.
+- On macOS, drag PNG, JPEG or WebP images together from Finder directly into the Codex composer for native previews. Mixed batches and the Hub picker continue to use file references.
+
+## [2.2.0] - 2026-12-13
+
+- Show each project root once. Expand **Files** for its contents. Registered subprojects keep their own headings without a duplicate folder in the parent tree.
+- Rename projects inline with **F2**. The **Files** menu now stays open when clicked and asks for confirmation before renaming a linked folder on disk.
+- Link files or folders to a session without moving the originals. Linked folders follow new children, respect exclusions, and show a notice when the preview is incomplete.
+- Studio checks the last exported content before saving. If another document or an editor changed the destination, compare it or choose another path. Stale task cards cannot resend a pending assignment.
+- Live Room shares deliverables independently. Replacing a task board or shared memory requires an explicit request with the current room revision.
+- File pickers and drops verify the native chat throughout delivery. Codex turn navigation resumes tracking new database entries after a rollback.
+- Merged history checks message ownership and visibility, and refreshes archived sources. Edited memory entries are checked again for conflicts before copying.
+- Keep selection on a renamed project and refresh linked files across windows even when the original conversation log has not changed.
+- Discard callbacks from a closed Side Chat and reject actions from stale merged history or memory views.
+- Protect user MCP settings during upgrades. Preserve unrelated TOML examples and array tables, skip identical writes and report configurations that cannot be merged safely.
+- Retry a Studio save after a failed metadata commit on Windows. Protect files replaced during a save even when their text is identical.
+- Pick up macOS file drags that announce their file types late, including the next drop after cancellation.
+- Drag conversations between projects and providers to merge histories. The drop target stays the native chat for future messages. Source projects retain a link, and activity stays with its original project.
+- Open **Memory · N** to review local excerpts, compare sources, resolve conflicts and manage personal notes. Memory is created on demand for groups only. It never updates project memory or sends messages to a provider.
+- Use **Files · N** to filter the existing project tree to one conversation. Click it again or choose **All files** to clear the filter without switching chats.
+- Restore individual conversations or dissolve a group. Manual notes and edits can be saved locally before dissolution. Concurrent changes require a refresh.
+
+## [2.1.1] - 2026-12-12
+
+- Studio follows documents, slides and canvases when their project moves. Reusing the old directory for another project no longer sends edits to its copy. Explicit exports outside the project keep their destination.
+- Codex opens conversations in the originating editor window, including VS Code Insiders. Stale navigation stops when you switch windows.
+- Setup now checks the installed Liquid Glass stylesheet and offers Claude’s new look when available. Hub leaves your appearance settings alone before you opt in. Setup & Environment Check reports SQLite availability and Linux turn navigation requirements.
+
+- Drag files directly from Finder into an open Codex Side Chat on macOS with Liquid Glass. The new `harnessHub.finderFileDrops` setting controls automatic detection. The receiver checks the target again before sending file references and reports a detected chat switch.
+- Drop files onto a provider icon in Agent Sessions. File imports preserve same-name documents, distinguish missing data from empty files and report partial failures. When a browser supplies a file and a matching name, Hub checks the bytes before reusing a local path.
+- Crossing Agent Sessions or Nexus with local files prepares the Side Chat drop target. If the receiving pane misses a Hub drag, a retry action lets you choose whether to send it. Dropping on a project in a short Explorer pane keeps the file in that project.
+- With Liquid Glass and Claude Code’s new look, the Side Chat toolbar hides the duplicate Session History action and keeps New Session. Background Claude tasks leave the current chat in place. Renaming, archiving or deleting a chat no longer reloads unrelated Webviews.
+- Codex turn jumps on macOS skip redundant accessibility scans. The clicked dot shows a pending state immediately and the ring moves after confirmation.
+- The turn rail uses the magnified dot position for the caption and the click. Codex navigation handles Chinese marker labels, delayed content and short final turns.
+- On macOS, Hub can reconnect moved folders on the internal Data volume by matching the folder identity inside your home directory. Unavailable projects keep their names and show Offline.
+- Named projects without folders keep their own tasks, artifacts and notes. Changes from an outdated dashboard are rejected. Pinned Markdown examples survive refreshes.
+- A manual row selection stays independent of background activity and the native conversation used for turn navigation. Marking all recent conversations read now covers all three providers at their maximum settings.
+- Codex uses its configured model. Dispatch waits for the matching thread and turn, leaves the current chat in place for background tasks and avoids resending after a lost receipt.
+
+- Git review reads bounded snapshots of untracked files. Codex detects replaced window logs, including a replacement with the previous file size and modification time.
+- The sidebar, Nexus and conversation rail check the origin of incoming UI messages. Native turn navigation keeps request data separate from the operating system script and checks the foreground before sending each key.
+- Old project directories are discovered from ownership records. The Hub preserves ambiguous copies for review. Feed excerpts, project notes and file summaries handle incomplete markup and preserve literal code examples.
+- Local handoff and Live Room sharing validate the selected communication files and project records. Invalid registrations or share requests leave existing records intact.
+
+## [2.1.0] - 2026-12-11
+
+- The Side Chat turn rail picks up new messages while a conversation is open. Codex reconciles native history with the live log, keeps the same turn selected when late replies arrive, and shows checkpoints for long conversations. The turn picker lists the full history.
+- Claude Code and Antigravity stop stepping when the active native chat or window changes. An out-of-range jump keeps its previous marker, and a delivered command is distinguished from a verified viewport.
+- Project task dispatch now reserves a task across windows before sending it. Late receipts preserve completed tasks. The dashboard only shows the selected project's collaboration room.
+- Multiple windows preserve unread timestamps, dedicated conversation IDs and concurrent project memory updates. Closing an HTML preview during startup releases its port. Timed-out peer reviews release their child process and return a short diagnostic.
+- Ephemeral peer answers open as read-only Markdown in the current window. Task receipts distinguish accepted work, a prepared draft, and a copy to the clipboard. Webviews render project and task labels as text.
+- Windows waits for the owned Codex process to close after a failed handoff. Concurrent file creation preserves the existing file, and project, annotation and settings writers check the latest stored values.
+- New project memory folders use the exact filesystem path and a full SHA-256 identifier. Verified legacy folders stay in place. The Hub shows a recovery location when old records do not identify their project.
+- Agent Sessions, Nexus, native session files, telemetry, Git and process management now have separate, explicitly named modules. The repository includes a feature verification table and a process lifecycle guide.
+
+## [2.0.21] - 2026-12-10
+
+- The Side Chat turn rail keeps the turn you pressed while its dots animate. Dragging still selects the dot at the release position.
+- Codex turn navigation now checks the native pane independently of the Hub's workspace filter. On macOS it can locate a message in the native transcript and verify that it entered the viewport, including while other threads are running. A changed session or an unconfirmed jump leaves the previous marker in place.
+- Selecting a turn after manually scrolling or reopening a Codex thread starts from the actual view. Long keyboard navigation can be cancelled, and the rail distinguishes key delivery from a verified arrival.
+
+## [2.0.20] - 2026-12-10
+
+- Clicking a grouped conversation resumes the target native chat directly from Agent Sessions, Nexus or search. Choose **View Merged History** in the conversation menu to open the read-only timeline.
+- Completing a history merge keeps you in the current view.
+- Rapid clicks open the most recently selected conversation in the originating window. If the group target was archived or removed, a surviving source can still be opened directly. Refreshing a busy history reader picks up newly appended messages.
+- Project removal counts native conversations and checks membership again after confirmation. An interrupted removal preserves a conversation that resumed writing. Project and attachment updates preserve unreadable metadata for recovery.
+- Concurrent history-group writes retry transient file-sharing errors on Windows. Live Room status returns room metadata, and local administrative credentials are kept out of status results and process arguments.
+
+## [2.0.19] - 2026-12-10
+
+- Click a conversation to select it in the Hub. Each running session has its own activity light. Background updates and native focus probes preserve the last clicked row. The turn rail and chat controls track the conversation open in Side Chat.
+- **Merge Histories…** groups readable Codex, Claude Code and Antigravity histories under one sidebar entry. Browse messages by source and time, refresh to see new turns and continue in the chosen native thread. Ungrouping restores the separate entries.
+- Delayed project launches and handoffs preserve manual session assignments across windows.
+- Removed the duplicate attachment picker from Tools. The native composer, file drag and drop and the attachment shortcut remain available.
+
+## [2.0.18] - 2026-12-10
+
+- Removed the token totals from the sidebar Tools menu and its maintenance entry. The Nexus dashboard continues to show daily and weekly usage and the breakdown by harness.
+
+## [2.0.17] - 2026-12-10
+
+- The sidebar pulses while a session is working. Waiting for input and unread replies have static indicators. Git changes in an empty project no longer light up its activity indicator.
+- Drag a project header onto another project or its materials folder to move the whole folder there. You can also open the project menu and choose **Move Project Folder into Another Project…**. The project keeps its sessions and files. The move stops if the destination name is taken or the folders are on different volumes.
+- Projects on the macOS Data volume retain their session assignments when the device number changes after reboot.
+
+## [2.0.16] - 2026-12-10
+
+- Moving or renaming a replacement folder at an offline project's previous path now preserves the original project's identity, aliases and shared memory.
+- Codex Side Chat handoffs stop before dispatch when the selected project folder disappears during activation.
+- Session cleanup validates native log paths before sending files to Trash. The test suite now uses a temporary user profile for local commits, builds and CI.
+
+## [2.0.15] - 2026-12-10
+
+- Projects added in a model workspace or from the sidebar share one local folder catalog. Empty workspaces expose the add button, and selecting a folder opens its file tree.
+- The catalog tracks folder identity through local renames and retains session assignments. The project menu includes separate actions for editing its display name and renaming its folder on disk.
+- Fixed session cleanup and partial failure reporting, Codex handoff deadlines, workspace trust checks, read-only previews, and the install and packaging checks.
+
+## [2.0.14] - 2026-12-10
+
+- Codex handoffs can resume a named thread and remember its task across model switches. The new `hub_handoff_to_codex` MCP tool routes to a matching open workspace window and returns a dispatch receipt.
+- Ordinary test runs skip the separate VS Code window used to capture the Explorer DOM. CI explicitly enables the live capture.
+
+## [2.0.13] - 2026-12-10
+
+### Changed
+- **Unified Context-Menu Convergence (Agent-Native `/side`)**:
+  - Removed all duplicate manual `Ask Side Question (/side)` entries from Project, Session, Folder, and File right-click context menus so human conversations route cleanly through native Side Chat panels while ephemeral zero-pollution `/side` consultations run invisibly through the built-in `hub_ask_peer_agent` MCP tool.
+- **100% Zero-Blend OEM Brand Icon Opacity (Including Drag State)**:
+  - Locked `.proj-harnesses`, `hub-active-icon-glow`, `.dr-vendors`, and `.dragging-row` brand icons to `opacity: 1` across resting, hover, drag, and active animation midpoint states so OEM brand SVGs never alpha-blend with underlying surfaces.
+- **Multi-Layer Automated Anti-Regression Defense**:
+  - Added live VS Code Explorer DOM + Chromium computed-style regression testing (`test/rendered.test.js`), unified managed `glass.css` import sync (`src/core/glassImports.js`), staged-index Git `pre-commit` verification (`.githooks/pre-commit`), and mandatory pre-package / CI rendered gates.
+
+### Fixed
+- **Context-Scoped Explorer `> Conversations` Scratch Header Suppression Across VS Code 1.133+ / 1.150+**:
+  - Scoped `themes/glass.css` scratch-header hiding via a native `harnessHub.isStandaloneWorkspace` toolbar marker across `.pane-header`, `h3.title`, and legacy `.icon` structures (while preserving any real user project named `Conversations`), and unified external `vscode_vibrancy.imports` syncing before Electron `out/main.js` bundling.
+- **Antigravity Native Attachment, Resilient Fallback & Panel Focus Alignment**:
+  - Updated `attachFilesToSideChat` so native `antigravity.addFileToChat` file-chip injection, `@path` clipboard copy, and `antigravity.panel.focus` execute with independent fault tolerance and accurate mixed file/folder counts.
+
+## [2.0.12] - 2026-12-10
+
+### Changed
+- **Theme-Invariant OEM Factory Brand Icons Across All Surfaces**:
+  - Replaced `fill="currentColor"` theme-tinted model glyphs across `Agent Sessions` (filter chips, `+` New Chat popover, Project participating-model badges, Session rows, context menus) and `Nexus × Briefing` (Active Stage badges, Parallel Flow pills, Handoff buttons, Project Dock, Deep-Read selector) with **100% authentic OEM factory brand colors**: Google Antigravity's official **4-color spectral gradient `A`** (unique per-instance SVG gradient IDs, immune to duplicate `<defs>` or hidden-container bugs), OpenAI Codex / ChatGPT's signature **`#10A37F` Emerald Blossom**, and Anthropic Claude Code's official **`#D97757` Terracotta Starburst**.
+  - Active flowing pixel-prism rows and collaborative Project headers now preserve the exact OEM icon colors untouched over a soft crystal separator halo instead of overriding icon fills to white or purple.
+- **Streamlined Global `≡` (`Tools`) Menu**:
+  - Focused the top-right `≡` menu on core global actions (`Nexus Dashboard & AI Briefing`, honest `Copy @File Mentions for Antigravity…` / `Attach Files to <Model> Side Chat…`, `Sync MCP & Global Rules`, conditional `Mark All Read (N)`, and `Environment & Maintenance` with integrated session refresh and orphan cleanup), eliminating 6 redundant items that duplicated per-Project context menus, the right-edge Turn Rail, or agent-native MCP tools.
+
+### Fixed
+- **Global Codex Deep Audit Hardening (Security, Cross-Process Atomicity, Concurrency & UI Performance)**:
+  - **Deletion & Filesystem Boundaries**: Enforced `isSafeSessionId` and `isStrictSubpath` across `AntigravityProvider`, `CodexProvider`, `ClaudeProvider`, and `fileTreeSync`; verified `(dev, ino)` identity on case-only renames; blocked external directory symlink escapes on file creation and untracked Git diff previews; protected dominant-repo rehomed Claude transcripts during Project deletion; prevented `reconcileDeletedCatalogSessions` from treating `archived = 1` Codex threads as deleted orphans; and blocked moving a Project root outside itself via drag-and-drop.
+  - **Cross-Process Atomic Locking & Multi-Window Isolation**: Added stale-recovering file locks and symlink-preserving atomic writes (`withFileLockSync` + `atomicWriteTextSync`) across `path-remaps.json`, `project-topology.json`, `session-extra-files.json`, `worktree-placements.json`, `SHARED_MEMORY.md`, Studio/Task-DAG stores, `claude-annotations.json`, `session_index.jsonl`, `.codex-global-state.json`, and Live Room stores; isolated concurrent `/side` answers, multi-session CLI terminals, and per-project Live Room bindings across windows; restricted Claude `/side` to read-only CLI tools (`--tools Read,Grep,Glob`) without silent cross-vendor fallback on explicit targets.
+  - **LAN Room, HTML Preview, RSS & Deploy Hardening**: Isolated Live Room localhost port previews onto derived one-way preview tokens and `/preview/<roomId>/` cookies while requiring explicit token headers on mutating room `POST` APIs; gated scripted HTML preview navigation behind modal confirmation; added DNS-resolved private-IP checks across HTTP redirects in `newsFeed.js`; enforced VS Code Restricted Mode trust checks on worktree creation; switched `deploy.js` `out/main.js` updates and `package-vsix.js` builds to atomic temp-file replacement with Hub-namespaced `.mhh-bak.` rotation.
+  - **Frontend Performance & Interaction Polish**: Lazy-rendered collapsed Project session trees on demand, auto-slept the 60fps Pixel-Prism `rAF` loop whenever all prism canvases scroll offscreen (waking instantly on scroll), fixed double-click title rename vs. single-click session open, guarded keyboard `Enter`/`Space` on child action buttons, and preserved post-mount Codex session launch intents.
+
+## [2.0.11] - 2026-12-10
+
+### Fixed
+- **Persistent Model Icons & Status Indicators on Hover / Click (Zero Disappearing Badges)**:
+  - Removed the hover/focus rules that hid participating Project model badges (`.proj-harnesses`: Antigravity, Codex, Claude Code), Project dirty indicators (`.proj-dirty-dot`), and Session activity dots (`.status-dot`) when hovering or clicking a Project or Session row.
+  - Project rows now yield only the rightmost count pill (`padding-right: 43px`) on hover so `[+]` and `[⋯]` appear cleanly beside the glowing model icons without overlap or vertical reflow; Session activity dots smoothly shift `23px` left of `[⋯]` on hover; removed sticky `:focus-within` action triggers so clicking a row and moving the pointer away immediately restores its clean resting layout.
+  - Illuminated `[+]` and `[⋯]` hover action buttons (`.mini-act`) in crisp pure white (`#ffffff`) on translucent dark micro-wafers over active session and collaborative Project right-hand deep prism nozzles.
+- **Permanent Multi-Root & Tombstone Deletion for Antigravity / CLI Conversations (No Self-Resurrection)**:
+  - Fixed a cross-root re-indexing bug where deleting an Antigravity conversation created under a secondary `app_data_dir` (such as `antigravity-cli`) via `ConversationService/DeleteConversation` only removed the summary row from `~/.gemini/antigravity/conversation_summaries.db`, allowing `~/.gemini/antigravity-cli/conversations/<id>.db` to be re-indexed back into `CONVERSATIONS` seconds later.
+  - `AntigravityProvider.deleteSession` now discovers all participating `~/.gemini/antigravity*` roots (`app_data_dir`), invokes CLI cleanup per secondary `app_data_dir`, purges `conversation_summaries`, `conversations_fts`, `conversation_parents`, `conversations/<id>.{db,pb,json}`, `brain/<id>`, `annotations/<id>.pbtxt`, and stale `presence/<id>.lock` across every root, and records a persistent deletion tombstone (`~/.multi-harness-hub/deleted-antigravity-sessions.json`) so background indexers can never resurrect a deleted conversation.
+
+## [2.0.10] - 2026-12-10
+
+### Changed
+- **Silky 60fps Rocket-Plume Fluidity (Eliminated Unfocused Webview 12fps Throttle & Binary Pop-In)**:
+  - Removed the `!document.hasFocus()` `84ms` (`12fps`) / `33ms` (`20–30fps` uneven v-sync) frame-loop throttle inside the sidebar Webview iframe so the active session and collaborative Project highlights run at a locked, buttery-smooth **60fps** (`~0.45–0.65 ms/frame`) even while typing in the Right Side Chat or Center Editor, pausing only when `document.hidden` or `reduceMotion` is active.
+  - Replaced binary spark thresholds and hard opacity floor jumps (`aMin = 0.38`) with smooth Hermite (`smoothstep`) advection and a 14-step eased alpha ramp (`PRISM_ALPHA_LEVELS = 14`, `aMin = 0.08..0.10 -> 0.96`), eliminating single-frame pixel blink/pop-in.
+- **Denser, Slightly Larger Shattered-Prism 3D Pixels**:
+  - Scaled each `2x` Retina prism shard tier up by `+1` device pixel (`3px / 4px / 5px / 6px` multi-shape shards on a compact `5–6px` micro-fractured lattice) and increased active wave coverage from `~42%` to **`~76%–84%`** (`baseThresh = 0.25 / 0.27`), eliminating sparse empty gaps while preserving undulating rocket-plume billows and `1px` jewel bevel seams.
+- **Luminous Self-Glowing Active Icons & High-Contrast Right-Nozzle Indicators**:
+  - Added semantic luminescence (`hub-active-icon-glow`) to active session model icons (`.session-item.active .sess-icon`) and collaborative Project right-side model badges (`.project-header.is-collab-project .proj-h-ic`): incandescent `#ffffff` vector cores with dual-layer sapphire / emerald / amethyst neon coronas over deep color nozzles, jewel-lit high-contrast halos over daylight white crystal, and crisp glowing white status dots & timestamps on right-hand deep accent nozzles.
+
+## [2.0.9] - 2026-12-10
+
+### Changed
+- **Right-to-Left Solid Gradient + Rocket-Plume Shattered-Prism 3D Pixel Highlight**:
+  - Replaced diagonal plane-wave and radial conic-fan patterns on active conversation cards and multi-agent Project headers with a **solid horizontal Right-to-Left (`270deg`) gradient** (`Deep Accent → Soft Crystal → Pure White`: Sapphire Blue for Antigravity, Jade Emerald for Codex / ChatGPT, Ultra Amethyst for Claude Code, and a live participating-only color blend for collaborative Projects).
+  - Upgraded the `2x` Retina canvas engine to **rocket-plume Right-to-Left (`←`) fluid dynamics** with **shattered-prism 3D pixel granularity**: a high-energy right-edge nozzle core expanding leftward via domain-warped 2D Murmur3 isotropic turbulent billows (zero diagonal stripe artifacts), multi-scale fractured prism chips (`sparkTile`, `smallTile`, `midTile`, rectangular `sw × sh` shards, and `crestTile` 3D raised blocks with `±1` device-pixel shatter jitter and `±2`-step facet refraction), top-left specular bevels, and bottom-right 3D extrusion at `~0.4–0.6 ms/frame`.
+
+### Fixed
+- **Permanent Fix for Codex Standalone No-Folder Chat (`"Unable to send message — Please open a folder or workspace to continue"`) Without Explorer Clutter**:
+  - Restored automatic neutral `~/.multi-harness-hub/Conversations` single-folder mounting (`ensureStandaloneWorkspaceMounted`, configurable via `harnessHub.autoMountStandaloneWorkspace`) when VS Code starts with zero open folders or launches a standalone Codex chat, satisfying OpenAI Codex's VS Code extension requirement (`canUseProjectlessThreads: false`) while automatically pruning the scratch folder whenever a real project folder is added in a multi-root workspace.
+  - Fixed `themes/glass.css` (`hub-standalone-explorer-hide-v1`) to match VS Code `ExplorerView`'s exact unlocalized `.pane-header > .icon[aria-label="Conversations" i]` DOM node in both collapsed (`>`) and expanded (`v`) states (and hide any stray split-view sash), completely eliminating the redundant `> Conversations` folder header above `Agent Sessions` while keeping all standalone chats strictly inside `CONVERSATIONS` across `AntigravityProvider`, `CodexProvider`, `ClaudeProvider`, and `ProviderRegistry`.
+
+## [2.0.8] - 2026-12-10
+
+### Fixed
+- **Full-Strip Crystal-Clear 3D Pixel-Prism Wave (Eliminated Milky Haze & Perimeter-Only Ring)**:
+  - Removed the interior sanctuary hole and spatial alpha fade-out so the flowing 3D micro-pixel lattice renders uniformly across the entire active session card and collaborative Project row (`x = 0..w, y = 0..h`) rather than only around the outer rim.
+  - Eliminated all milky/foggy visual layers across both `Liquid Glass Light` and `Liquid Glass Dark`: stripped full-card background gradient washes, diagonal sheen sweeps, external gray drop-shadow squares that bled into inter-pixel gaps, and CSS layer opacity washing on idle collaborative projects.
+  - Upgraded the device-pixel renderer to a 3-tier swelling & rising micro-facet wave (`smallTile -> tile -> crestTile` with overhead `1px` jewel bevels and pure untouched transparent glass between every pixel), preserving crisp AAA text legibility and sub-millisecond frame times (`~0.5–0.8 ms/frame`).
+
+## [2.0.7] - 2026-12-10
+
+### Changed
+- **Live Collaborative Project Colors**: Multi-agent Project headers now render exactly the colors of the agents that participate, recomputed on every refresh. Antigravity + Codex flows blue and green, Antigravity + Claude Code flows blue and purple, Codex + Claude Code flows green and purple, and all three flow blue, green and purple. The pixel relief, the rotating 1px shard rim, the glass tint, and the active icon/count accents all follow the live participant set (no more fixed rainbow with pink and amber).
+
+## [2.0.6] - 2026-12-10
+
+### Fixed
+- **No More White Slabs or Black Bars on Active Rows**: Active sessions and focused projects previously painted a near-opaque white fill (Light) or near-opaque navy fill (Dark) plus a `backdrop-filter` that can composite dark inside VS Code webviews, breaking the Liquid Glass translucency. They now use a faint model-tinted glass wash with a thin accent edge, so the frosted sidebar shows through in both themes.
+- **Cleaner Pixel Relief Colors**: Light-theme highlight bevels use pale model tints instead of pure white, the white sheen band is now a faint color sweep, dark-theme pixels use brighter luminous tones with softer relief shadows, and heavy text halos were removed.
+
+## [2.0.5] - 2026-12-10
+
+### Fixed
+- **Project Row Hover Actions Layout Regression**: A v2.0.4 stacking rule (`.project-header > *`) outranked `.proj-actions { position: absolute }`, pushing every project's hover `+` / `⋯` buttons into the text flow. The rule now excludes `.proj-actions`, restoring the zero-reflow floating actions.
+- **Blank-Frame Flicker on List Refresh**: Active session and collaborative project prism canvases are now reused across sidebar re-renders and painted synchronously on first mount, so background state pushes never flash an empty card.
+
+### Changed
+- **Faster, Crisper Pixel-Prism Engine**: Rewrote the embossed pixel renderer to snap every tile to whole device pixels, cache per-canvas grid geometry, quantize colors into a pre-built lookup table, and batch same-color pixels into a single fill (about 0.2–0.6 ms per frame for all visible prisms). The loop drops to ~12 fps when the window is unfocused, stops when hidden, and honors both `prefers-reduced-motion` and VS Code's `workbench.reduceMotion`.
+- **Calmer, More Legible Relief**: Pixels now concentrate in a flowing perimeter band with a faint interior shimmer, keeping model icons, titles, metadata, status dots, and count badges fully legible in both Liquid Glass themes. README showcase plates were regenerated to match.
+
+## [2.0.4] - 2026-12-10
+
+### Added
+- **Semantic 4-Colorway 3D Embossed Pixel-Prism Relief**: Upgraded active conversation cards and multi-agent collaborative Project headers in `Agent Sessions` to a viewport-culled `2.3px` 3D embossed micro-pixel crystal lattice (top-left specular bevels, sub-pixel drop shadows, 18-segment micro-faceted rotating `1px` perimeter rings, and a calm text-reading sanctuary) tailored by agent identity — **Sapphire Blue** for **Antigravity**, **Jade Emerald Green** for **Codex / ChatGPT**, **Ultra Amethyst Purple** for **Claude Code**, and **Polychromatic Spectrum** for collaborative **Projects** involving two or more model families across both `Liquid Glass Dark` and `Liquid Glass Light`.
+- **Product Showcase, Design Philosophy & System Architecture Plates**: Added `2x` Retina workbench overview, tactile design-grammar comparison, and 3-layer system architecture blueprint plates (`docs/assets/`) along with a dedicated **Design Philosophy** guide across GitHub and VS Code Marketplace documentation.
+
+## [2.0.3] - 2026-12-10
+
+### Added
+- **Flowing Prismatic Ultra-Shard Active Session Highlight**: Styled the active conversation card (`.session-item.active`) in `Agent Sessions` with a segmented rotating `1px` prismatic crystal border ring (`@property --hub-ultra-angle`) and five counter-drifting multi-angle polygonal glass facets inspired by Claude Code's `Fable` / `Ultra` thinking-effort aesthetic, tailored for both `Liquid Glass Dark` and `Liquid Glass Light` with full `prefers-reduced-motion` support.
+
+### Fixed
+- **Zero-Flicker Session Switching (Eliminated `Target -> Previous -> Target` Bounce)**:
+  - Fixed `AntigravityProvider.detectFocusedSession`, `ClaudeProvider.detectFocusedSession`, and `detectActiveSideChatHarness` treating unrelated `state.vscdb-wal` writes (such as the sidebar Webview's own `vscode.setState()` persistence ~140ms after a click) as fresh Side Chat focus timestamps for the previously open conversation or harness panel.
+  - Added end-to-end `runWithSessionLaunchLock` protection across Left `Agent Sessions`, Center `Nexus`, `Omni-Search`, and `SideChatTurnRailProvider` so neither active harness selection nor left-tree highlight can bounce back to the previous conversation while a Side Chat switch is in flight, automatically unlocking as soon as the target conversation mounts.
+  - Updated `AntigravityProvider.launchInExtension` and `CodexProvider.launchInExtension` to dispatch the target `sessionId` route directly before focusing the container, avoiding briefly painting the previous thread in the Right Side Chat pane.
+
+## [2.0.2] - 2026-12-10
+
+### Fixed
+- **Left `Agent Sessions` Scroll Sovereignty (Zero Auto-Yank)**: Eliminated the background focus ping-pong between `WelcomePanelController`, `SessionsViewProvider`, and `CodexProvider` that repeatedly scrolled the left sidebar back to the currently open conversation when users scrolled upward through long `PROJECTS` and `CONVERSATIONS` lists, and added explicit user-scroll and pointer-hover guards in the sidebar Webview.
+- **Clean Native `Explorer` Layout Without Synthetic `> Conversations` Folder Pane**: Removed automatic workspace-folder hijacking onto `~/.multi-harness-hub/Conversations` (and automatically closes legacy single-folder `Conversations` mounts on reload) so VS Code's native Explorer never renders a redundant `> Conversations` folder accordion above `Agent Sessions`, while keeping `PROJECTS` and `CONVERSATIONS` cleanly separated inside `Agent Sessions`.
+- **Fast-Drag Side Chat Dropzone & Center Editor File Drops**: Added a `360ms` IPC resize grace window on the Side Chat attachment dropzone to prevent premature `dragleave` collapse during fast Finder/Explorer drags, pre-expanded the dropzone when dragging file chips from Center `Nexus`, scoped `glass.css` Webview pointer-event overrides strictly to sidebar `WebviewView`s so dragging files onto the Center Editor opens tabs normally, and shrunk post-jump Turn Rail focus blur immediately so it never blocks Side Chat scrolling.
+- **Standalone vs. Project Isolation & Safe Teardown**: Prevented unsent standalone `+` clicks from re-homing subsequent Project/DAG launches, preserved original working directories for standalone Claude Code CLI `--resume`, isolated standalone and persistent `AI Briefing Deep Read` threads from overwriting project `SHARED_MEMORY.md`, hardened monorepo sub-project `collectGitDiff` and orphaned session cleanup, and expanded `--uninstall` to strip bundled `glass.css` from Electron `out/main.js`.
+
+## [2.0.1] - 2026-12-10
+
+### Added
+- **Direct 1-Click Standalone Conversations & Neutral `Conversations` Workspace**: Added a dedicated `+` button on the **`CONVERSATIONS`** section header, 1-click standalone chat creation from the top `+` action inside any model workspace (`Antigravity`, `Codex`, or `Claude Code`), a 1-click **Move to Standalone Conversations** session menu action, and automatic mounting of a neutral `~/.multi-harness-hub/Conversations` workspace when VS Code launches with **No Folder Opened** (`harnessHub.autoMountStandaloneWorkspace`).
+- **1-Click Side Chat Attachment Picker (`⌥⌘A` / `Ctrl+Alt+A`)**: Added `Harness Hub: Attach Files or Folders to Active Side Chat…` across the Command Palette, Explorer context menu, and `Agent Sessions -> Tools` menu to attach multiple files (`.pptx`, `.pdf`, images, code) and folders directly into the active Side Chat.
+
+### Fixed
+- **Strict `PROJECTS` vs `CONVERSATIONS` Isolation**: Prevented ordinary projectless conversations across Antigravity, Codex, and Claude Code from forcing a Project selection on launch or being arbitrarily merged into existing Projects via open workspace folders, broad home directories, or synthesized `ws:*` buckets.
+- **Codex & Side Chat Universal Drag-and-Drop Attachments**: Fixed Electron sandboxed Webview drops silently ignoring non-image attachments (such as `.pptx`, `.pdf`, `.docx`, `.md`, source files, and folders from Finder, desktop apps, or `Agent Sessions`) by turning the Side Chat boundary rail into a zero-interference drag-and-drop attachment relay powered by `chatgpt.addFileToThread` and `claude-vscode.addToChat`.
+
+### Changed
+- **100% English Documentation, Installer Prompts & UI Descriptions**: Standardized all READMEs, release documentation (`.github/RELEASING.md`), installer scripts (`Install-Workbench.command`, `install.sh`, `install.ps1`), file-tree purpose summaries, Git Diff headings, and persistent review/deep-read session titles (`AI Briefing Deep Read`, `AI Code Review`) to English while maintaining backward compatibility with existing local threads.
+
+## [2.0.0] - 2026-12-10
+
+### Added
+- **Unified Native `Explorer -> Agent Sessions` Workbench**: Seamlessly integrates alongside VS Code's native `Folders`, `Open Editors`, `Outline`, and `Timeline` panels with globally accessible cross-workspace **Projects** (preserving all cross-model conversations, tasks, and files inside every Project) and workspace-filtered standalone **Conversations** across **Google Antigravity**, **OpenAI Codex**, and **Anthropic Claude Code**.
+- **Real-Time Bidirectional Side Chat Sync**: Instant focus highlight, rename, pin, archive, and permanent deletion sync across Left `Agent Sessions`, Center `Nexus` Flight Deck, and Right `Codex` / `Claude Code` / `Antigravity` Side Chats (with automatic companion SQLite catalog reconciliation and zero-flicker Webview state persistence).
+- **Auto-Floating Side Chat Left-Boundary Conversation Turn Rail (`• | • | ... ⦿` & `⌥⌘T`)**: Strictly hidden on Start/New-Chat screens and auto-reveals smoothly when hovering the left boundary of active Antigravity, Codex, and Claude Code Side Chat conversations with Apple macOS Dock cosine-wave magnification, frameless single-line prompt summaries, vertical pointer scrubbing, and 1-click in-place turn jumping across all 3 harnesses.
+- **Built-In 39-Tool `harness-hub` MCP Server**: Zero-dependency stdio MCP server exposing cross-model `/side` ephemeral peer reviews (`hub_ask_peer_agent`), Git-clean project `SHARED_MEMORY.md`, Multi-Agent Task DAGs, Slide Decks & Architecture Canvases (`.html` Browser Mode), Structured Specs (`.md` Reader Mode), and LAN Live Rooms.
+- **Visual `Nexus × Briefing` Center Deck**: Live multi-agent telemetry micro-rings, strict project-scoped `Active` stage & `Continue` resume cards, `Changes` Git delta radar, `Projects` dock with 7-day compute spectrum, and Economist × Substack Global AI Intelligence Briefing with 1-click **Deep Read**.
+- **First-Class `Liquid Glass Light` & `Liquid Glass Dark` Themes + 1-Click Deployment Parity**: Native VS Code Color Themes with automatic OS Sunrise/Sunset switching, upfront OS permission preflight (`App Management` & `Accessibility` on macOS, Gatekeeper quarantine cleanup, PowerShell guidance on Windows), clean `--uninstall` teardown, and out-of-the-box Marketplace onboarding (`Harness Hub: Enable Liquid Glass`).
