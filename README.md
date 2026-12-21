@@ -3,7 +3,7 @@
 **Unify Antigravity, OpenAI Codex, and Claude Code into One Symbiotic Spatial Workbench inside Orca.**
 **在 Orca 原生三栏工作台内，将 Antigravity、OpenAI Codex 与 Claude Code 无缝融合为同一套丝滑协同系统。**
 
-[**English**](#why-multi-harness-hub--pain-points-solved) · [**简体中文说明**](#为什么需要-multi-harness-hub解决了哪些核心痛点) · [**Full Chinese Guide (中文专版)**](https://github.com/La5zY/orca-multi-harness-hub/blob/main/docs/README.zh-CN.md) · [**VS Code Companion Extension**](https://github.com/La5zY/multi-harness-hub) · `v2.6.0`
+[**English**](#why-multi-harness-hub--pain-points-solved) · [**简体中文说明**](#为什么需要-multi-harness-hub解决了哪些核心痛点) · [**Full Chinese Guide (中文专版)**](https://github.com/La5zY/orca-multi-harness-hub/blob/main/docs/README.zh-CN.md) · [**VS Code Companion Extension**](https://github.com/La5zY/multi-harness-hub) · `v2.7.0`
 
 ![Multi-Harness Hub Cover — One Project, Three Flagship Harnesses](https://raw.githubusercontent.com/La5zY/orca-multi-harness-hub/main/assets/cover.png)
 
@@ -20,7 +20,7 @@ Modern AI-native engineers rarely rely on a single model: you might architect wi
 | **3. Blind Multi-Agent Handoffs & Duplicate Work**<br/>No clear view of who owns what step, in what order, or whether a reviewer rejected a change. | **Zero-Config Visual Workflow DAG (`Agent Hub`)**<br/>Assign tasks in plain natural language; the 42-tool `harness-hub` MCP materializes a live `01 → 02 → 03` DAG in the Right Sidebar with 1-click reassignment and closed-loop `Builder ⇄ Reviewer` gates. |
 | **4. Broken CLI Flags & Account Model Mismatches**<br/>Hardcoded GPT/Codex model slugs fail on ChatGPT-authenticated accounts, and UI effort sliders rarely change real CLI flags. | **Dynamic Entitlement Discovery & Real CLI Binding**<br/>Auto-discovers live entitled models from `~/.codex/models_cache.json` & `config.toml`, binds Claude-style segmented Thinking Effort (`low`..`xhigh`) & Fast Mode 1:1 to real CLI flags, and self-heals invalid model configs. |
 | **5. Missing Chain-of-Thought & Diff Blindness on Non-Code Files**<br/>Historical turns lose reasoning traces, and standard Git views cannot diff `.pptx`, `.docx`, `.xlsx`, or `.pdf` deliverables. | **Real-Time CoT Frontier & Universal Semantic Diff**<br/>Streams live auto-expanding Chain-of-Thought (`.mhh-ti-cot`) above the composer, opens touched files in an in-session split reader, and diffs Office decks, docs, sheets, PDFs, images, and CJK prose alongside code. |
-| **6. Heavy Overlay Plugins That Fight Native Orca**<br/>Overlays break native menus, themes, or require restarting the IDE to disable. | **Lossless Optical Coupling & 0ms Zero-Restart Teardown**<br/>Preserves **0 bytes modified** in `/Applications/Orca.app`, inherits native Orca menus/shortcuts, syncs Dark/Light themes in 0ms, and restores stock Orca instantaneously when disabled. |
+| **6. Heavy Overlay Plugins & JS Memory Bloat**<br/>Overlays break native menus, eat 120MB+ V8 heap per IDE, or require restarting to disable. | **Shared ~1.7MB Rust Core Engine & 0ms Zero-Restart Teardown**<br/>Native Universal Binary Rust daemon (`mhh-core`) + Node-API `mmap`/Protobuf/Myers-Diff accelerator shared over Unix Socket by VS Code & Orca, **0 bytes modified** in `/Applications/Orca.app`, and 0ms teardown when disabled. |
 
 ---
 
