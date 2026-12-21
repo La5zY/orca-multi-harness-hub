@@ -20363,15 +20363,6 @@ function registerBuiltinHubMcpServer({
   const isDefaultExtensionMcp =
     path.basename(serverScriptPath) === "hubMcpServer.js" &&
     path.basename(path.dirname(serverScriptPath)) === "mcp";
-  if (isDefaultExtensionMcp && !fs.existsSync(canonicalStandaloneMcp)) {
-    const bundledMcp = path.join(root, "orca-plugin", "mcp", "hubMcpServer.cjs");
-    if (fs.existsSync(bundledMcp)) {
-      try {
-        fs.mkdirSync(path.dirname(canonicalStandaloneMcp), { recursive: true, mode: 0o700 });
-        atomicWriteTextSync(canonicalStandaloneMcp, fs.readFileSync(bundledMcp, "utf8"), { defaultMode: 0o755 });
-      } catch {}
-    }
-  }
   const effectiveScriptPath =
     isDefaultExtensionMcp && fs.existsSync(canonicalStandaloneMcp)
       ? canonicalStandaloneMcp
