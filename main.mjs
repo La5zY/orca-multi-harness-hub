@@ -669,6 +669,36 @@ function resolveMediaDir(pluginDir) {
   return path.resolve(pluginDir, "..", "media");
 }
 
+// 自动探测本机 Orca 渲染层内置的 KaTeX 排版模块与矢量字体样式表（零硬编码 hash，跨版本自动适配）
+function discoverOrcaRendererMathAssets(baseHome = HOME) {
+  const dirs = [
+    "/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/renderer/assets",
+    path.join(baseHome, "Applications", "Orca.app", "Contents", "Resources", "app.asar.unpacked", "out", "renderer", "assets"),
+    "/opt/Orca/resources/app.asar.unpacked/out/renderer/assets",
+    "/usr/lib/orca/resources/app.asar.unpacked/out/renderer/assets",
+  ];
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    dirs.push(path.join(process.env.LOCALAPPDATA, "Programs", "Orca", "resources", "app.asar.unpacked", "out", "renderer", "assets"));
+  }
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const names = fs.readdirSync(dir);
+      const katexCss = names.find((n) => /^katex-[A-Za-z0-9_-]+\.css$/i.test(n)) || "";
+      const katexJs =
+        names.find((n) => /^katex-[A-Za-z0-9_-]+\.js$/i.test(n) && !/^katex\.min-/i.test(n)) || "";
+      if (katexJs || katexCss) {
+        return {
+          assetsDir: dir,
+          katexJs: katexJs ? `./assets/${katexJs}` : "",
+          katexCss: katexCss ? `./assets/${katexCss}` : "",
+        };
+      }
+    } catch {}
+  }
+  return { assetsDir: "", katexJs: "", katexCss: "" };
+}
+
 // 启动嵌入式 127.0.0.1 回环网关与 CDP 深度耦合服务
 async function startEmbeddedOrcaPrism({
   controller,
@@ -1023,6 +1053,175 @@ async function startEmbeddedOrcaPrism({
         return;
       }
       res.writeHead(400).end("Unsupported kind");
+      return;
+    }
+
+    // [ZH] 剪贴板粘贴附件落盘端点（支持 Cmd+V 直接粘贴截图/复制的图片或大段片段至当前会话输入框）
+    // [EN] Clipboard paste attachment endpoint (persists Cmd+V pasted images/snippets into `~/.multi-harness-hub/attachments/`)
+    if (pathname === "/clipboard-attachment" && req.method === "POST") {
+      if (req.headers["x-mhh-token"] !== sessionToken) {
+        res.writeHead(403).end("Forbidden");
+        return;
+      }
+      applySafeCorsOrigin(req, res);
+      const rawBody = await readUtf8BodyWithLimit(req, res, 28 * 1024 * 1024);
+      if (rawBody === null) return;
+      try {
+        const payload = JSON.parse(rawBody || "{}");
+        const dataUrl = String(payload.dataUrl || "");
+        const m = /^data:([a-z0-9.+/-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+        if (!m) {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Invalid base64 dataUrl" }));
+          return;
+        }
+        const mime = m[1].toLowerCase();
+        const extByMime = {
+          "image/png": "png",
+          "image/jpeg": "jpg",
+          "image/jpg": "jpg",
+          "image/webp": "webp",
+          "image/gif": "gif",
+          "image/bmp": "bmp",
+          "image/svg+xml": "svg",
+          "application/pdf": "pdf",
+          "text/plain": "txt",
+        };
+        const ext = extByMime[mime] || String(payload.ext || "png").replace(/[^a-z0-9]/gi, "").toLowerCase() || "png";
+        const buf = Buffer.from(m[2], "base64");
+        if (!buf.length || buf.length > 20 * 1024 * 1024) {
+          res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Attachment size out of bounds" }));
+          return;
+        }
+        const attDir = path.join(baseHome, ".multi-harness-hub", "attachments");
+        fs.mkdirSync(attDir, { recursive: true, mode: 0o700 });
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+        const digest = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 8);
+        const rawBase = String(payload.fileName || "")
+          .replace(/\.[^.]+$/, "")
+          .replace(/[^A-Za-z0-9._\u4e00-\u9fa5-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 36);
+        const fileName = `${rawBase || "pasted-image"}-${stamp}-${digest}.${ext}`;
+        const outPath = path.join(attDir, fileName);
+        fs.writeFileSync(outPath, buf, { mode: 0o600 });
+        try {
+          const entries = fs
+            .readdirSync(attDir)
+            .map((name) => {
+              const fp = path.join(attDir, name);
+              try {
+                const st = fs.statSync(fp);
+                return st.isFile() ? { fp, mtimeMs: st.mtimeMs } : null;
+              } catch {
+                return null;
+              }
+            })
+            .filter(Boolean)
+            .sort((a, b) => b.mtimeMs - a.mtimeMs);
+          for (const old of entries.slice(180)) {
+            try {
+              fs.unlinkSync(old.fp);
+            } catch {}
+          }
+        } catch {}
+        const realPath = fs.realpathSync.native ? fs.realpathSync.native(outPath) : outPath;
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            path: realPath,
+            realPath,
+            name: fileName,
+            ext,
+            size: buf.length,
+            isFile: true,
+            isDirectory: false,
+          })
+        );
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+      return;
+    }
+
+    // [ZH] 原生系统级附件复制端点（支持将本地图片像素直接写入系统剪贴板，或复制文本/路径，确保跨应用 Cmd+V 即粘即用）
+    // [EN] Native system-clipboard attachment copy endpoint (copies image pixels or file text/path directly to OS clipboard)
+    if (pathname === "/copy-attachment" && req.method === "POST") {
+      if (req.headers["x-mhh-token"] !== sessionToken) {
+        res.writeHead(403).end("Forbidden");
+        return;
+      }
+      applySafeCorsOrigin(req, res);
+      const rawBody = await readUtf8BodyWithLimit(req, res, 64 * 1024);
+      if (rawBody === null) return;
+      try {
+        const payload = JSON.parse(rawBody || "{}");
+        const targetPath = String(payload.path || "").trim();
+        const mode = String(payload.mode || "auto").toLowerCase();
+        if (!targetPath || !path.isAbsolute(targetPath) || !fs.existsSync(targetPath)) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "File not found" }));
+          return;
+        }
+        const realPath = fs.realpathSync.native ? fs.realpathSync.native(targetPath) : fs.realpathSync(targetPath);
+        const st = fs.statSync(realPath);
+        const ext = path.extname(realPath).replace(/^\./, "").toLowerCase();
+        const isImg = ["png", "jpg", "jpeg", "gif", "bmp", "tiff", "tif", "webp"].includes(ext);
+
+        if (process.platform === "darwin" && st.isFile() && isImg && (mode === "auto" || mode === "image")) {
+          const osaClass = ext === "jpg" || ext === "jpeg" ? "JPEG picture" : ext === "gif" ? "GIF picture" : ext === "tiff" || ext === "tif" ? "TIFF picture" : "«class PNGf»";
+          const copiedImg = await new Promise((resolve) => {
+            execFile(
+              "/usr/bin/osascript",
+              [
+                "-e",
+                "on run argv",
+                "-e",
+                `set the clipboard to (read (POSIX file (item 1 of argv)) as ${osaClass})`,
+                "-e",
+                "end run",
+                realPath,
+              ],
+              { timeout: 4000 },
+              (err) => resolve(!err)
+            );
+          });
+          if (copiedImg) {
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ ok: true, copiedKind: "image", realPath }));
+            return;
+          }
+        }
+
+        const textToCopy =
+          mode === "path" || st.isDirectory()
+            ? realPath
+            : st.isFile() && st.size <= 512 * 1024 && !isImg
+              ? fs.readFileSync(realPath, "utf8")
+              : realPath;
+
+        if (process.platform === "darwin") {
+          const copiedTxt = await new Promise((resolve) => {
+            const child = spawn("/usr/bin/pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+            child.on("error", () => resolve(false));
+            child.on("close", (code) => resolve(code === 0));
+            child.end(Buffer.from(textToCopy, "utf8"));
+          });
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: copiedTxt, copiedKind: mode === "path" || st.isDirectory() ? "path" : "text", realPath }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, fallbackText: textToCopy, realPath }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
       return;
     }
 
@@ -1617,6 +1816,8 @@ async function startEmbeddedOrcaPrism({
     return { clientSource, buildHash, activeKey: `${sessionToken}:${buildHash}` };
   }
 
+  const discoveredMathAssets = discoverOrcaRendererMathAssets(baseHome);
+
   function buildClientBootstrapExpression() {
     const { clientSource, buildHash } = readClientSourceAndHash();
     const configPayload = {
@@ -1626,6 +1827,10 @@ async function startEmbeddedOrcaPrism({
       ownerKind,
       enableSse: Boolean(enableSse),
       subagentPrefixes: collectInternalSubagentPrefixes(baseHome),
+      hostAssets: {
+        katexJs: discoveredMathAssets.katexJs,
+        katexCss: discoveredMathAssets.katexCss,
+      },
     };
     return `(() => {\nif (typeof window === "undefined" || window !== window.top) return;\nwindow.__MHH_ORCA_PRISM_CONFIG__ = ${JSON.stringify(configPayload)};\nconst __mhhRunBoot = () => {\n${clientSource}\n};\nif (document.head && document.body) __mhhRunBoot();\nelse document.addEventListener("DOMContentLoaded", __mhhRunBoot, { once: true });\n})();`;
   }
@@ -1890,8 +2095,12 @@ async function startEmbeddedOrcaPrism({
         if (attachedTargets.size > 0) bareOrcaChecked = false;
         return { attachedCount: attachedTargets.size, port: info.port };
       } catch {
-        browserClient.close();
-        browserClient = null;
+        if (browserClient) {
+          try {
+            browserClient.close();
+          } catch {}
+          browserClient = null;
+        }
         attachedTargets.clear();
       }
     }
@@ -19304,16 +19513,38 @@ const { atomicWriteTextSync, isJsonObject, withFileLockSync } = require("./fileS
 // 解析本机 Orca 应用的数据根目录（macOS / Windows / Linux），仅在已安装 Orca 时用于同步 MCP 服务
 function resolveOrcaDataDir(baseHome = HOME, platform = process.platform, env = process.env) {
   if (platform === "darwin") {
-    return path.join(baseHome, "Library", "Application Support", "Orca");
+    const appSup = path.join(baseHome, "Library", "Application Support");
+    const lower = path.join(appSup, "orca");
+    const upper = path.join(appSup, "Orca");
+    if (fs.existsSync(lower)) return lower;
+    return upper;
   }
   if (platform === "win32") {
     const appData = env?.APPDATA || path.join(baseHome, "AppData", "Roaming");
-    return path.join(appData, "Orca");
+    const lower = path.join(appData, "orca");
+    const upper = path.join(appData, "Orca");
+    return fs.existsSync(lower) ? lower : upper;
   }
   const xdg = env?.XDG_CONFIG_HOME || path.join(baseHome, ".config");
   const lower = path.join(xdg, "orca");
   const upper = path.join(xdg, "Orca");
   return fs.existsSync(lower) ? lower : upper;
+}
+
+// 优先解析独立于任何 IDE App Bundle 的系统级 Node 可执行文件，确保关闭/卸载 VS Code 后 MCP 服务依然 100% 可用
+function resolveStandaloneNodeCommand(nodeBin = "") {
+  const isIdeHelperBin = (p) =>
+    /Visual Studio Code|Code Helper|Cursor\.app|Windsurf\.app/i.test(String(p || ""));
+  if (nodeBin && !isIdeHelperBin(nodeBin)) return nodeBin;
+  const { findBinary } = require("./cliProcesses");
+  const found = findBinary("node");
+  if (found && fs.existsSync(found) && !isIdeHelperBin(found)) return found;
+  if (process.platform !== "win32") {
+    for (const sysCand of ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]) {
+      if (fs.existsSync(sysCand)) return sysCand;
+    }
+  }
+  return nodeBin || found || process.execPath || "node";
 }
 
 // 无损将内置 harness-hub MCP 服务登记/更新至 Orca 的 mcp-servers/.orca/bot-tools.json（保留既有 UUID、agentsOff 与其他服务）
@@ -19331,8 +19562,7 @@ function registerOrcaBotToolsMcpServer({
   if (!forceCreateDir && !fs.existsSync(dataDir)) {
     return { ok: true, updated: false, skipped: true, botToolsPath: "" };
   }
-  const { findBinary } = require("./cliProcesses");
-  const command = nodeBin || findBinary("node") || process.execPath || "node";
+  const command = resolveStandaloneNodeCommand(nodeBin);
   const electron = !/^node(?:\.exe)?$/i.test(path.basename(command));
   const botToolsPath = path.join(dataDir, "mcp-servers", ".orca", "bot-tools.json");
   try {
@@ -20128,17 +20358,25 @@ function registerBuiltinHubMcpServer({
   if (active?.version && active.version !== installed[1]) {
     return { ok: false, registered: [], errors: [], error: "A different Hub version is active. Reload this window." };
   }
-  const { findBinary } = require("./cliProcesses");
   const paths = resolveConfigPaths(baseHome);
   const canonicalStandaloneMcp = path.join(baseHome, ".multi-harness-hub", "bin", "hubMcpServer.cjs");
   const isDefaultExtensionMcp =
     path.basename(serverScriptPath) === "hubMcpServer.js" &&
     path.basename(path.dirname(serverScriptPath)) === "mcp";
+  if (isDefaultExtensionMcp && !fs.existsSync(canonicalStandaloneMcp)) {
+    const bundledMcp = path.join(root, "orca-plugin", "mcp", "hubMcpServer.cjs");
+    if (fs.existsSync(bundledMcp)) {
+      try {
+        fs.mkdirSync(path.dirname(canonicalStandaloneMcp), { recursive: true, mode: 0o700 });
+        atomicWriteTextSync(canonicalStandaloneMcp, fs.readFileSync(bundledMcp, "utf8"), { defaultMode: 0o755 });
+      } catch {}
+    }
+  }
   const effectiveScriptPath =
     isDefaultExtensionMcp && fs.existsSync(canonicalStandaloneMcp)
       ? canonicalStandaloneMcp
       : serverScriptPath;
-  const command = nodeBin || findBinary("node") || process.execPath || "node";
+  const command = resolveStandaloneNodeCommand(nodeBin);
   const electron = !/^node(?:\.exe)?$/i.test(path.basename(command));
   const { completed: registered, errors } = updateMcpConfigs(paths, null, (id, entries) => {
     const prev = entries.get("harness-hub");
@@ -23270,7 +23508,7 @@ function readDirectoryIdentity(folder) {
         let uuid;
         try {
           const plist = execFileSync("/usr/sbin/diskutil", ["info", "-plist", volume], {
-            encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"],
+            encoding: "utf8", timeout: 6000, stdio: ["ignore", "pipe", "ignore"],
           });
           uuid = plist.match(/<key>VolumeUUID<\/key>\s*<string>([0-9a-f-]+)<\/string>/iu)?.[1];
         } catch {}
@@ -23297,9 +23535,20 @@ function readDataVolumeId(identity) {
     const key = [device, mount.ino, mount.birthtimeNs].join(":");
     if (dataVolume?.key === key) return dataVolume.uuid;
     if (Date.now() < retryVolumeAt) return "";
-    const plist = execFileSync("/usr/sbin/diskutil", ["info", "-plist", dataMount], {
-      encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"],
-    });
+    let plist = "";
+    try {
+      plist = execFileSync("/usr/sbin/diskutil", ["info", "-plist", dataMount], {
+        encoding: "utf8", timeout: 6000, stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch (firstErr) {
+      if (firstErr?.code === "ETIMEDOUT" || firstErr?.signal === "SIGTERM") {
+        plist = execFileSync("/usr/sbin/diskutil", ["info", "-plist", dataMount], {
+          encoding: "utf8", timeout: 6000, stdio: ["ignore", "pipe", "ignore"],
+        });
+      } else {
+        throw firstErr;
+      }
+    }
     const uuid = plist.match(/<key>VolumeUUID<\/key>\s*<string>([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})<\/string>/iu)?.[1];
     if (!uuid || !/<key>Internal<\/key>\s*<true\s*\/>/u.test(plist)) {
       retryVolumeAt = Date.now() + 30000;
