@@ -19533,9 +19533,9 @@ function resolveOrcaDataDir(baseHome = HOME, platform = process.platform, env = 
 
 // 优先解析独立于任何 IDE App Bundle 的系统级 Node 可执行文件，确保关闭/卸载 VS Code 后 MCP 服务依然 100% 可用
 function resolveStandaloneNodeCommand(nodeBin = "") {
+  if (nodeBin) return nodeBin;
   const isIdeHelperBin = (p) =>
     /Visual Studio Code|Code Helper|Cursor\.app|Windsurf\.app/i.test(String(p || ""));
-  if (nodeBin && !isIdeHelperBin(nodeBin)) return nodeBin;
   const { findBinary } = require("./cliProcesses");
   const found = findBinary("node");
   if (found && fs.existsSync(found) && !isIdeHelperBin(found)) return found;
@@ -19544,7 +19544,7 @@ function resolveStandaloneNodeCommand(nodeBin = "") {
       if (fs.existsSync(sysCand)) return sysCand;
     }
   }
-  return nodeBin || found || process.execPath || "node";
+  return found || process.execPath || "node";
 }
 
 // 无损将内置 harness-hub MCP 服务登记/更新至 Orca 的 mcp-servers/.orca/bot-tools.json（保留既有 UUID、agentsOff 与其他服务）
