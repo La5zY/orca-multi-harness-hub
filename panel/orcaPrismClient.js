@@ -6,12 +6,15 @@
 (function () {
   "use strict";
 
+  if (typeof window === "undefined" || window !== window.top) return;
+
   const cfg = window.__MHH_ORCA_PRISM_CONFIG__;
   if (!cfg || !cfg.gatewayOrigin || !cfg.token) return;
   const ACTIVE_INSTANCE_KEY = cfg.buildHash ? `${cfg.token}:${cfg.buildHash}` : String(cfg.token);
 
   if (
     window.__MHH_ORCA_PRISM_ACTIVE__ === ACTIVE_INSTANCE_KEY &&
+    typeof window.__MHH_ORCA_PRISM_TEARDOWN__ === "function" &&
     document.getElementById("mhh-orca-prism-style") &&
     (document.getElementById("mhh-orca-unified-tree")?.isConnected ||
       !document.querySelector("[data-sidebar-content-shell]"))
@@ -32,7 +35,7 @@
     } catch {}
   }
 
-  window.__MHH_ORCA_PRISM_ACTIVE__ = ACTIVE_INSTANCE_KEY;
+  let instanceBootCommitted = false;
 
   const ORIGIN = String(cfg.gatewayOrigin).replace(/\/+$/, "");
   const TOKEN = String(cfg.token);
@@ -5706,7 +5709,15 @@
 
   // [ZH] 右侧单一「智能体」融合工作台：34px 灵动分段顶栏（工作流 | 会话索引 | 简报）+ 右上看板 + 右下内嵌终端 + 资源管理器关联文件折叠抽屉
   // [EN] Single-Surface Right-Sidebar Agent Hub: 34px Segmented Bar (Workflow | History | Briefing) + Dashboard + Docked Terminal + Explorer Session Files Drawer
-  let unifiedVaultSubMode = "workflow";
+  const VAULT_SUBMODE_STORAGE_KEY = "mhh.orca.vaultSubMode.v1";
+  let unifiedVaultSubMode = (() => {
+    try {
+      return window.localStorage?.getItem(VAULT_SUBMODE_STORAGE_KEY) === "briefing" ? "briefing" : "workflow";
+    } catch {
+      return "workflow";
+    }
+  })();
+  let vaultSubModeHydrated = false;
   let fallbackRightSidebarTab = "";
   let explorerSessionTarget = null;
   const collapsedExplorerDirs = new Set();
@@ -5878,9 +5889,11 @@
     if (projectPath) {
       rightTermProjectPath = projectPath;
       rightTermScope = scope || "project";
+      rightTermCwd = projectPath;
     } else if (scope === "system") {
       rightTermProjectPath = "";
       rightTermScope = "system";
+      rightTermCwd = hubHomeDir || "~";
     }
     syncRightTerminalDockHeader();
     mountSurfacesIntoOrcaDom();
@@ -6667,11 +6680,17 @@
     );
   }
 
+  function onWindowResizeForModelPopover() {
+    if (!modelEffortPopover.hidden) positionModelEffortPopover();
+  }
+  window.addEventListener("resize", onWindowResizeForModelPopover);
+
   // ============================================================================
   // [ZH] 全模型灵动双工语音对话引擎（同时覆盖 Antigravity / Codex / Claude 以及中栏对话舞台与 Orca 原生聊天页）
   // [EN] Universal Creative Duplex Voice Conversation Engine (Antigravity / Codex / Claude across Inspector & Native Chat)
   // ============================================================================
   const voiceRuntime = {
+    startSeq: 0,
     listening: false,
     duplex: false,
     speaking: false,
@@ -6696,9 +6715,10 @@
 
   function stripMarkdownForNaturalSpeech(rawText) {
     return String(rawText || "")
-      .replace(/```[\s\S]*?```/g, " ")
+      .slice(0, 8192)
+      .replace(/```[\s\S]*?(?:```|$)/g, " ")
       .replace(/`[^`\n]+`/g, " ")
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/\[([^\[\]\n]+)\]\([^)\n]+\)/g, "$1")
       .replace(/https?:\/\/\S+/g, " ")
       .replace(/(?:\/[\w.-]+){2,}/g, " ")
       .replace(/[#>*_~|-]+/g, " ")
@@ -6878,13 +6898,14 @@
   }
 
   async function startVoiceCapture(binding, duplexMode = false) {
-    if (!binding) return;
+    if (!binding || disposed) return;
     try {
       window.speechSynthesis?.cancel?.();
     } catch {}
     voiceRuntime.speaking = false;
 
     stopVoiceCapture({ keepDuplex: false });
+    const mySeq = ++voiceRuntime.startSeq;
     voiceRuntime.activeBinding = binding;
     voiceRuntime.duplex = Boolean(duplexMode);
     voiceRuntime.listening = true;
@@ -6892,6 +6913,7 @@
     voiceRuntime.latestTranscript = "";
 
     const applySpokenDelta = (spokenText, isFinal = false) => {
+      if (disposed || voiceRuntime.startSeq !== mySeq) return;
       const clean = String(spokenText || "").trim();
       if (!clean) return;
       try {
@@ -6916,6 +6938,9 @@
     try {
       if (typeof window.api?.speech?.getModelStates === "function") {
         const states = await window.api.speech.getModelStates();
+        if (disposed || voiceRuntime.startSeq !== mySeq || !voiceRuntime.listening || voiceRuntime.activeBinding !== binding) {
+          return;
+        }
         const list = Array.isArray(states) ? states : Object.values(states || {});
         useOrcaNeuralSpeech = list.some((m) => m && (m.status === "ready" || m.installed === true || m.active === true));
       }
@@ -6924,7 +6949,7 @@
     if (navigator.mediaDevices?.getUserMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (!voiceRuntime.listening || voiceRuntime.activeBinding !== binding) {
+        if (disposed || voiceRuntime.startSeq !== mySeq || !voiceRuntime.listening || voiceRuntime.activeBinding !== binding) {
           for (const t of stream.getTracks()) t.stop();
           return;
         }
@@ -6950,6 +6975,12 @@
               if (unsubPartial) voiceRuntime.orcaSpeechUnsubs.push(unsubPartial);
               if (unsubFinal) voiceRuntime.orcaSpeechUnsubs.push(unsubFinal);
               await window.api.speech.startDictation({ language: isOrcaZh() ? "zh" : "en" });
+              if (disposed || voiceRuntime.startSeq !== mySeq || !voiceRuntime.listening) {
+                try {
+                  void window.api?.speech?.stopDictation?.();
+                } catch {}
+                return;
+              }
               const proc = actx.createScriptProcessor(2048, 1, 1);
               proc.onaudioprocess = (e) => {
                 if (!voiceRuntime.orcaSpeechActive) return;
@@ -7277,7 +7308,6 @@
         "ResourceURLs",
         "application/vnd.code.uri-list",
         "text/uri-list",
-        "text/plain",
       ].includes(t)
     );
   }
@@ -7294,6 +7324,7 @@
       seen.add(normKey);
       const hintDir = Boolean(typeof entry === "object" && entry?.isDirectory);
       const meta = await queryLocalFileMeta(decoded);
+      if (typeof entry === "string" && meta && meta.exists === false) continue;
       const finalPath = meta?.realPath || decoded;
       const isDir = meta ? Boolean(meta.isDirectory) : hintDir;
       const baseName =
@@ -8778,6 +8809,10 @@
   function renderProjectBranch(proj, childProjectsMap, depth = 0, opts = {}) {
     const branchWrap = document.createElement("div");
     branchWrap.className = "mhh-ut-branch-wrap";
+    const visited = opts.visited instanceof Set ? opts.visited : new Set();
+    if (!proj || visited.has(proj.id) || depth > 8) return branchWrap;
+    const nextVisited = new Set(visited);
+    nextVisited.add(proj.id);
     const isCollapsed = collapsedProjectIds.has(proj.id);
     const active = isNavActive("project", proj.id);
     const ownsActiveChild =
@@ -9020,7 +9055,8 @@
 
     pRow.addEventListener("click", () => {
       collapsedProjectIds.delete(proj.id);
-      const leadSess = visibleSessions[0] || (proj.sessions || [])[0] || null;
+      const leadSess =
+        visibleSessions[0] || (convFilterHarness === "all" ? (proj.sessions || [])[0] : null) || null;
       if (leadSess) {
         setSingleActiveNav("session", `${leadSess.harness}:${leadSess.id}`);
       } else {
@@ -9078,7 +9114,7 @@
 
       // 2) 嵌套子项目
       for (const childProj of nestedChildren) {
-        children.appendChild(renderProjectBranch(childProj, childProjectsMap, depth + 1));
+        children.appendChild(renderProjectBranch(childProj, childProjectsMap, depth + 1, { visited: nextVisited }));
       }
 
       // 3) Screenshot 5 原生会话展示与 `+N ›` 折叠胶囊（非焦点项目超过 2 条闲置会话时自动折叠为 `[✓ [A][🟢] +N ›]`）
@@ -9201,9 +9237,11 @@
       const pRepoMeta = p.path ? findOrcaRepoMetaForPath(p.path) : null;
       if (pRepoMeta?.hiddenFromSidebar) continue;
       const parentProj = p.parentProjectId ? byId.get(p.parentProjectId) : null;
+      const parentRepoMeta = parentProj?.path ? findOrcaRepoMetaForPath(parentProj.path) : null;
+      const parentHidden = Boolean(parentRepoMeta?.hiddenFromSidebar);
       const sameCanonicalAsParent =
         parentProj && p.path && parentProj.path && canonicalOrcaPathKey(p.path) === canonicalOrcaPathKey(parentProj.path);
-      if (parentProj && !pRepoMeta && !sameCanonicalAsParent) {
+      if (parentProj && !parentHidden && !pRepoMeta && !sameCanonicalAsParent) {
         const arr = childProjectsMap.get(p.parentProjectId) || [];
         arr.push(p);
         childProjectsMap.set(p.parentProjectId, arr);
@@ -9445,13 +9483,16 @@
       unifiedTree.appendChild(groupBox);
     }
 
-    // 底部独立会话（严格仅包含不属于任何项目的会话，绝不与上方项目树重复）
-    if (cleanStandalone.length > 0) {
+    // 底部独立会话（严格仅包含不属于任何项目的会话，且同步遵循顶栏模型筛选器）
+    const visibleStandalone = cleanStandalone.filter(
+      (s) => convFilterHarness === "all" || s.harness === convFilterHarness
+    );
+    if (visibleStandalone.length > 0) {
       const sep = document.createElement("div");
       sep.className = "mhh-ut-section-sep";
       sep.style.cursor = "pointer";
       const sepTitle = document.createElement("span");
-      sepTitle.textContent = `${standaloneCollapsed ? "▸" : "▾"} ${L("\u72ec\u7acb\u4f1a\u8bdd", "Standalone")} (${cleanStandalone.length})`;
+      sepTitle.textContent = `${standaloneCollapsed ? "▸" : "▾"} ${L("\u72ec\u7acb\u4f1a\u8bdd", "Standalone")} (${visibleStandalone.length})`;
       const sepHint = document.createElement("span");
       sepHint.style.opacity = "0.68";
       sepHint.style.fontWeight = "500";
@@ -9464,7 +9505,7 @@
       unifiedTree.appendChild(sep);
 
       if (!standaloneCollapsed) {
-        for (const s of cleanStandalone) {
+        for (const s of visibleStandalone) {
           unifiedTree.appendChild(renderConversationEntry(s, ""));
         }
       }
@@ -10974,6 +11015,10 @@
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         unifiedVaultSubMode = modeId;
+        vaultSubModeHydrated = true;
+        try {
+          window.localStorage?.setItem(VAULT_SUBMODE_STORAGE_KEY, modeId);
+        } catch {}
         vaultSegBar.dataset.sig = "";
         void syncOrcaRightSidebar(modeId === "briefing" ? "briefing" : "nexus");
       });
@@ -11052,6 +11097,13 @@
     }
 
     if (isUnifiedAgentTab) {
+      if (!vaultSubModeHydrated && curTab) {
+        vaultSubModeHydrated = true;
+        unifiedVaultSubMode = curTab.includes("multi-harness-hub") ? "briefing" : "workflow";
+        try {
+          window.localStorage?.setItem(VAULT_SUBMODE_STORAGE_KEY, unifiedVaultSubMode);
+        } catch {}
+      }
       if (vaultSegBar.parentElement !== rightPanel || rightPanel.firstElementChild !== vaultSegBar) {
         rightPanel.insertBefore(vaultSegBar, rightPanel.firstChild);
       }
@@ -11188,7 +11240,7 @@
   // 将统一左栏树、右侧原生智能体融合看板与中栏历史会话阅读器挂载到 Orca 原生锚点
   let lastSeenNativeRepoHdrSig = "";
   function mountSurfacesIntoOrcaDom() {
-    if (disposed || window.__MHH_ORCA_PRISM_ACTIVE__ !== ACTIVE_INSTANCE_KEY) return;
+    if (disposed || (instanceBootCommitted && window.__MHH_ORCA_PRISM_ACTIVE__ !== ACTIVE_INSTANCE_KEY)) return;
     // 严格仅在「工作区」视图的 [data-sidebar-projects-list] 存在时挂载左栏树；切换到「活动」等其他左轨页时立即退让，彻底杜绝双层叠影
     const projectsSlot = document.querySelector("[data-sidebar-projects-list]");
     const projectsSlotVisible = Boolean(
@@ -11600,7 +11652,8 @@
       activeTab &&
         (activeTab.contentType === "editor" ||
           activeTab.contentType === "diff" ||
-          activeTab.contentType === "browser")
+          activeTab.contentType === "browser" ||
+          activeTab.contentType === "agent-session")
     );
   }
 
@@ -12121,6 +12174,9 @@
       lastOpenSplitSpec = null;
       writePersistedStageState({ centerMode: "native", splitFilePath: "" });
     }
+    if (activeInspectedConversation && (voiceRuntime.listening || voiceRuntime.duplex || voiceRuntime.speaking)) {
+      stopVoiceCapture();
+    }
     stopLiveInspectorTailTimer();
     closeModelEffortPopover();
     threadInspector.hidden = true;
@@ -12167,9 +12223,17 @@
       }
       if (target === "briefing") {
         unifiedVaultSubMode = "briefing";
+        vaultSubModeHydrated = true;
+        try {
+          window.localStorage?.setItem(VAULT_SUBMODE_STORAGE_KEY, "briefing");
+        } catch {}
         vaultSegBar.dataset.sig = "";
       } else {
         unifiedVaultSubMode = "workflow";
+        vaultSubModeHydrated = true;
+        try {
+          window.localStorage?.setItem(VAULT_SUBMODE_STORAGE_KEY, "workflow");
+        } catch {}
         vaultSegBar.dataset.sig = "";
       }
       const hubTabId = resolveHubRightSidebarTabId();
@@ -12745,7 +12809,7 @@
       return;
     }
     const tokenRe =
-      /<agent-embed\s+[^>]*src=["']file:\/\/([^"']+)["'][^>]*>\s*(?:<\/agent-embed>)?|`([^`\n]+)`|\[([^\]]+)\]\(file:\/\/([^)\s]+)\)|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)|\*\*([^*]+)\*\*|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?"'`\]])/gi;
+      /<agent-embed\s+[^>]{0,1024}?\bsrc=["']file:\/\/([^"']+)["'][^>]{0,512}?>\s*(?:<\/agent-embed>)?|`([^`\n]+)`|\[([^\[\]\n]+)\]\(((?:file|https?):\/\/[^)\s]+)\)|\*\*([^*\n]+)\*\*|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?"'`\]])/gi;
     let lastIdx = 0;
     let m;
     while ((m = tokenRe.exec(src)) !== null) {
@@ -12798,59 +12862,61 @@
         }
         container.appendChild(codeEl);
       } else if (m[3] !== undefined && m[4] !== undefined) {
-        const rawTarget = m[4];
-        const hashIdx = rawTarget.indexOf("#");
-        const encodedPath = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
-        const hashFrag = hashIdx >= 0 ? rawTarget.slice(hashIdx + 1) : "";
-        let decodedPath = encodedPath;
-        try {
-          decodedPath = decodeURIComponent(encodedPath);
-        } catch {}
-        const lineMatch = /^L(\d+)(?:-L?(\d+))?/i.exec(hashFrag);
-        const lineHint = lineMatch ? Number.parseInt(lineMatch[1], 10) : 0;
-        const lineEndHint = lineMatch?.[2] ? Number.parseInt(lineMatch[2], 10) : lineHint;
+        if (/^file:\/\//i.test(m[4])) {
+          const rawTarget = m[4].replace(/^file:\/\//i, "");
+          const hashIdx = rawTarget.indexOf("#");
+          const encodedPath = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+          const hashFrag = hashIdx >= 0 ? rawTarget.slice(hashIdx + 1) : "";
+          let decodedPath = encodedPath;
+          try {
+            decodedPath = decodeURIComponent(encodedPath);
+          } catch {}
+          const lineMatch = /^L(\d+)(?:-L?(\d+))?/i.exec(hashFrag);
+          const lineHint = lineMatch ? Number.parseInt(lineMatch[1], 10) : 0;
+          const lineEndHint = lineMatch?.[2] ? Number.parseInt(lineMatch[2], 10) : lineHint;
 
-        const linkLabel = m[3];
-        const linkBtn = document.createElement("button");
-        linkBtn.type = "button";
-        linkBtn.className = "mhh-md-file-link";
-        linkBtn.dataset.fileHref = decodedPath;
-        linkBtn.title = lineHint > 0 ? `${decodedPath} (L${lineHint}${lineEndHint > lineHint ? `-${lineEndHint}` : ""})` : decodedPath;
-        linkBtn.appendChild(buildFileTypeBadgeNode(decodedPath));
-        const lblSpan = document.createElement("span");
-        lblSpan.textContent = linkLabel;
-        linkBtn.appendChild(lblSpan);
-        linkBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          void openSmartFileOrArtifactInOrca({
-            filePath: decodedPath,
-            lineHint,
-            lineEndHint,
-            label: linkLabel,
-            repoRoot: ctx.projectPath,
-            workspaceId: ctx.workspaceId,
+          const linkLabel = m[3];
+          const linkBtn = document.createElement("button");
+          linkBtn.type = "button";
+          linkBtn.className = "mhh-md-file-link";
+          linkBtn.dataset.fileHref = decodedPath;
+          linkBtn.title = lineHint > 0 ? `${decodedPath} (L${lineHint}${lineEndHint > lineHint ? `-${lineEndHint}` : ""})` : decodedPath;
+          linkBtn.appendChild(buildFileTypeBadgeNode(decodedPath));
+          const lblSpan = document.createElement("span");
+          lblSpan.textContent = linkLabel;
+          linkBtn.appendChild(lblSpan);
+          linkBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            void openSmartFileOrArtifactInOrca({
+              filePath: decodedPath,
+              lineHint,
+              lineEndHint,
+              label: linkLabel,
+              repoRoot: ctx.projectPath,
+              workspaceId: ctx.workspaceId,
+            });
           });
-        });
-        container.appendChild(linkBtn);
-      } else if (m[5] !== undefined && m[6] !== undefined) {
+          container.appendChild(linkBtn);
+        } else {
+          const a = document.createElement("a");
+          a.className = "mhh-md-ext-link";
+          a.href = m[4];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = `${m[3]} ↗`;
+          container.appendChild(a);
+        }
+      } else if (m[5] !== undefined) {
+        const strong = document.createElement("strong");
+        appendInlineMarkdown(strong, m[5], ctx, depth + 1);
+        container.appendChild(strong);
+      } else if (m[6] !== undefined) {
         const a = document.createElement("a");
         a.className = "mhh-md-ext-link";
         a.href = m[6];
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = `${m[5]} ↗`;
-        container.appendChild(a);
-      } else if (m[7] !== undefined) {
-        const strong = document.createElement("strong");
-        appendInlineMarkdown(strong, m[7], ctx, depth + 1);
-        container.appendChild(strong);
-      } else if (m[8] !== undefined) {
-        const a = document.createElement("a");
-        a.className = "mhh-md-ext-link";
-        a.href = m[8];
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.textContent = `${m[8]} ↗`;
+        a.textContent = `${m[6]} ↗`;
         container.appendChild(a);
       }
       lastIdx = m.index + m[0].length;
@@ -13660,11 +13726,14 @@
     const userEl = createTurnDomElement(userTurnObj, act, resolvedWorkspaceId, {
       isLatestTurn: false,
       isLiveRunning: false,
+      turnIndex: act.turns.length - 2,
     });
+    userEl.dataset.streamUserReqId = requestId;
     let assistantEl = createTurnDomElement(assistantTurnObj, act, resolvedWorkspaceId, {
       isLatestTurn: true,
       isLiveRunning: true,
       forceExpanded: true,
+      turnIndex: act.turns.length - 1,
     });
     assistantEl.dataset.streamReqId = requestId;
     stream.insertBefore(userEl, liveHud);
@@ -13672,7 +13741,7 @@
     onTurnCountDelta?.(2);
     stream.scrollTop = stream.scrollHeight;
 
-    let liveRefs = { stream, liveHud, sendBtn, act, resolvedWorkspaceId, assistantEl };
+    let liveRefs = { stream, liveHud, sendBtn, ta, act, resolvedWorkspaceId, userEl, assistantEl };
     setInspectorSendBtnState(sendBtn, true);
 
     const streamRecord = {
@@ -13734,6 +13803,9 @@
           nextEl.dataset.streamReqId = requestId;
           if (phase === "error") {
             nextEl.dataset.turnTransientError = "1";
+            const curUserEl =
+              curStream.querySelector(`.mhh-ti-turn[data-stream-user-req-id="${requestId}"]`) || liveRefs.userEl;
+            if (curUserEl) curUserEl.dataset.turnTransientError = "1";
           }
           if (userToggled) {
             const repCot = nextEl.querySelector(".mhh-ti-cot");
@@ -13755,6 +13827,9 @@
           sessionPayloadCache.set(sessKey, liveRefs.act || act);
           if (phase === "done" && assistantTurnObj.body) {
             speakAssistantReplyNaturally(assistantTurnObj.body);
+          } else if (phase === "error" && cleanText && liveRefs.ta && !liveRefs.ta.value.trim()) {
+            liveRefs.ta.value = cleanText;
+            draftTextBySessionKey.set(sessKey, cleanText);
           }
           if (phase !== "error") {
             window.setTimeout(() => requestActiveInspectorLiveSync({ immediate: true }), 180);
@@ -13836,10 +13911,16 @@
   // [ZH] 在中栏渲染与原生 Orca 无缝融合的对话舞台（极简 38px 顶栏、会话内实时思维链 + 底部前沿进度 HUD、模型胶囊右侧素雅高级文件/记忆微触发器）
   // [EN] Render native-fused Center Conversation Stage (clean 38px header, in-session Chain-of-Thought + bottom frontier Live HUD, quiet-luxury composer actions)
   function renderConversationThreadInspector(act, resolvedWorkspaceId = "") {
+    const prevKey = activeInspectedConversation
+      ? `${activeInspectedConversation.harness}:${activeInspectedConversation.sessionId}`
+      : "";
+    const sessKey = `${act.harness}:${act.sessionId}`;
+    if (prevKey && prevKey !== sessKey && (voiceRuntime.listening || voiceRuntime.duplex || voiceRuntime.speaking)) {
+      stopVoiceCapture();
+    }
     stopLiveInspectorTailTimer();
     mountSurfacesIntoOrcaDom();
     activeInspectedConversation = act;
-    const sessKey = `${act.harness}:${act.sessionId}`;
     if (lastOpenSplitSpec && lastOpenSplitSpec.sessKey !== sessKey) {
       lastOpenSplitSpec = null;
     }
@@ -14195,6 +14276,7 @@
           createTurnDomElement(t, act, resolvedWorkspaceId, {
             isLatestTurn: idx === turns.length - 1,
             isLiveRunning: isLiveRunningNow,
+            turnIndex: idx,
           })
         );
       });
@@ -14547,17 +14629,20 @@
     sendBtn.setAttribute("aria-label", L("\u53d1\u9001", "Send"));
     sendBtn.innerHTML = `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`;
 
-    const inspectorVoiceCluster = createVoiceClusterForComposer({
-      getText: () => ta.value,
-      setText: (val) => {
-        ta.value = val;
-        draftTextBySessionKey.set(sessKey, val);
-        autoResizeTextarea();
+    const inspectorVoiceCluster = createVoiceClusterForComposer(
+      {
+        getText: () => ta.value,
+        setText: (val) => {
+          ta.value = val;
+          draftTextBySessionKey.set(sessKey, val);
+          autoResizeTextarea();
+        },
+        submit: () => {
+          submitComposer(ta.value.trim() || (pendingAttachmentsBySessionKey.get(sessKey) || []).length ? "send" : "draft");
+        },
       },
-      submit: () => {
-        submitComposer(ta.value.trim() || (pendingAttachmentsBySessionKey.get(sessKey) || []).length ? "send" : "draft");
-      },
-    });
+      { autoPrune: true }
+    );
 
     toolsRight.append(inspectorVoiceCluster, sendBtn);
     cardBar.append(toolsLeft, toolsRight);
@@ -14943,7 +15028,14 @@
           stream.insertBefore(nextEl, liveHud);
         }
 
-        if (isLatest && !prevSeenKeys.has(turnKey) && turnData?.role !== "user" && turnData?.body) {
+        if (
+          isLatest &&
+          !freshLiveRunning &&
+          !turnData.isThinkingOnly &&
+          !prevSeenKeys.has(turnKey) &&
+          turnData?.role !== "user" &&
+          turnData?.body
+        ) {
           speakAssistantReplyNaturally(turnData.body);
         }
       }
@@ -15150,10 +15242,11 @@
     const touchedContainers = new Set();
 
     for (const row of rows) {
-      if (row.dataset.mhhCheckedSubagent === "1") continue;
       const text = String(row.textContent || "").trim();
       if (!text) continue;
-      row.dataset.mhhCheckedSubagent = "1";
+      const rowSig = `${text.slice(0, 160)}::${subagentPrefixes.size}`;
+      if (row.dataset.mhhCheckedSubagent === rowSig) continue;
+      row.dataset.mhhCheckedSubagent = rowSig;
 
       let isInternalSubagent = false;
       const m = text.match(/Antigravity\s+([0-9a-f]{8})\b/i);
@@ -15172,6 +15265,10 @@
       if (isInternalSubagent) {
         row.dataset.mhhSubagentHidden = "1";
         row.style.display = "none";
+        if (row.parentElement) touchedContainers.add(row.parentElement);
+      } else if (row.dataset.mhhSubagentHidden === "1") {
+        delete row.dataset.mhhSubagentHidden;
+        row.style.display = "";
         if (row.parentElement) touchedContainers.add(row.parentElement);
       }
     }
@@ -16110,6 +16207,7 @@
               spawnNewPane: true,
               targetHarness: spec.targetHarness,
               projectPath: spec.projectPath || "",
+              prompt: ta.value,
             },
             surface
           );
@@ -16323,6 +16421,7 @@
 
   // 刷新左栏统一项目→对话→文件层级树（带结构指纹去重与帧合并，无变化轮询 0 DOM 开销）
   let initialMetaHydrated = false;
+  let lastSyncedBackendRuntimeSig = "";
   async function refreshTopbarMeta(forceRender = false) {
     try {
       const resp = await fetch(`${ORIGIN}/meta?token=${encodeURIComponent(TOKEN)}`);
@@ -16390,22 +16489,33 @@
           });
         }
       }
-      if (!initialMetaHydrated && meta.runtimeModelEffort && typeof meta.runtimeModelEffort === "object") {
+      if (meta.runtimeModelEffort && typeof meta.runtimeModelEffort === "object") {
         const rt = meta.runtimeModelEffort;
-        if (rt.modelByVendor && typeof rt.modelByVendor === "object") {
-          Object.assign(modelEffortState.modelByVendor, rt.modelByVendor);
-        }
-        if (rt.effortByVendor && typeof rt.effortByVendor === "object") {
-          Object.assign(modelEffortState.effortByVendor, rt.effortByVendor);
-        }
-        if (rt.fastByVendor && typeof rt.fastByVendor === "object") {
-          for (const vk of ["antigravity", "codex", "claude"]) {
-            if (typeof rt.fastByVendor[vk] === "boolean") {
-              modelEffortState.fastByVendor[vk] = rt.fastByVendor[vk];
+        const rtSig = JSON.stringify({
+          m: rt.modelByVendor || null,
+          e: rt.effortByVendor || null,
+          f: rt.fastByVendor || null,
+        });
+        if (!initialMetaHydrated || rtSig !== lastSyncedBackendRuntimeSig) {
+          lastSyncedBackendRuntimeSig = rtSig;
+          if (rt.modelByVendor && typeof rt.modelByVendor === "object") {
+            Object.assign(modelEffortState.modelByVendor, rt.modelByVendor);
+          }
+          if (rt.effortByVendor && typeof rt.effortByVendor === "object") {
+            Object.assign(modelEffortState.effortByVendor, rt.effortByVendor);
+          }
+          if (rt.fastByVendor && typeof rt.fastByVendor === "object") {
+            for (const vk of ["antigravity", "codex", "claude"]) {
+              if (typeof rt.fastByVendor[vk] === "boolean") {
+                modelEffortState.fastByVendor[vk] = rt.fastByVendor[vk];
+              }
             }
           }
+          persistModelEffortState();
+          if (typeof activeComposerSetHarness === "function") {
+            activeComposerSetHarness(modelEffortState.vendor);
+          }
         }
-        persistModelEffortState();
       }
       if (meta.focusedTaskBoard && typeof meta.focusedTaskBoard === "object") {
         hubFocusedTaskBoard = meta.focusedTaskBoard;
@@ -16548,7 +16658,7 @@
       lastMetaRenderSig = "";
       void refreshTopbarMeta(true);
     } else if (act.kind === "openRightDockedTerminal") {
-      setRightDockedTerminalOpen(true);
+      setRightDockedTerminalOpen(true, act.projectPath || "", act.projectName || "", act.scope || "");
     } else if (act.kind === "activateWorkspace" || act.kind === "focusTerminal" || act.kind === "revealLiveStage") {
       void activateWorktreeInCenterStage(act.projectPath || "", act.workspaceId || "");
     }
@@ -16807,8 +16917,18 @@
       }
     }
   }
+  function onWindowDragEndOrBlur() {
+    activeDragPayload = null;
+    stageDropHalo.hidden = true;
+    threadInspector.querySelector(".mhh-ti-card")?.classList.remove("is-file-drop-over");
+    for (const el of document.querySelectorAll(".is-drop-target")) {
+      el.classList.remove("is-drop-target");
+    }
+  }
   window.addEventListener("dragover", onNativeStageDragOver, true);
   window.addEventListener("drop", onNativeStageDrop, true);
+  window.addEventListener("dragend", onWindowDragEndOrBlur, true);
+  window.addEventListener("blur", onWindowDragEndOrBlur);
 
   // 当用户点击原生 Bots 区域或原生顶栏切换按钮时，自动收起中栏历史对话检视器并刷新右侧智能体融合看板状态
   function onWindowClickCapture(ev) {
@@ -16958,7 +17078,7 @@
   if (document.documentElement) {
     themeObserver.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["class", "data-theme", "style", "lang"],
+      attributeFilter: ["class", "data-theme", "lang"],
     });
   }
 
@@ -17007,7 +17127,7 @@
       es.onmessage = (ev) => {
         try {
           const pkt = JSON.parse(ev.data);
-          if (pkt.event === "hub.changed") {
+          if (pkt.event === "hub.changed" || pkt.event === "connected") {
             if (!sseRefreshTimer) {
               sseRefreshTimer = window.setTimeout(() => {
                 sseRefreshTimer = 0;
@@ -17083,6 +17203,22 @@
     disposed = true;
     stopLiveInspectorTailTimer();
     stopVoiceCapture();
+    for (const [sKey, rec] of Array.from(activeInspectorStreamsBySessionKey.entries())) {
+      if (rec && !rec.finished && rec.requestId) {
+        rec.finished = true;
+        try {
+          void fetch(`${ORIGIN}/rpc`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Mhh-Token": TOKEN },
+            body: JSON.stringify({
+              name: "hub.sidebarMessage",
+              input: { type: "abortInspectorTurn", requestId: rec.requestId, sessionKey: sKey },
+            }),
+          }).catch(() => {});
+        } catch {}
+      }
+    }
+    activeInspectorStreamsBySessionKey.clear();
     workspaceBoardBtnObserver?.disconnect();
     workspaceBoardBtnObserver = null;
     observedNativeBoardBtn = null;
@@ -17091,6 +17227,10 @@
     activeOpenSplitFileFn = null;
     activeCloseSplitFileFn = null;
     activeIsSplitOpenFn = null;
+    if (scheduledTreeRaf) {
+      window.cancelAnimationFrame(scheduledTreeRaf);
+      scheduledTreeRaf = 0;
+    }
     if (voiceRuntime.waveRaf) {
       window.cancelAnimationFrame(voiceRuntime.waveRaf);
       voiceRuntime.waveRaf = 0;
@@ -17137,6 +17277,9 @@
     window.removeEventListener("pointercancel", onSidebarPointerRelease, true);
     window.removeEventListener("dragover", onNativeStageDragOver, true);
     window.removeEventListener("drop", onNativeStageDrop, true);
+    window.removeEventListener("dragend", onWindowDragEndOrBlur, true);
+    window.removeEventListener("blur", onWindowDragEndOrBlur);
+    window.removeEventListener("resize", onWindowResizeForModelPopover);
     const rp = document.querySelector("[data-right-sidebar-panel]");
     if (rp) delete rp.dataset.mhhVaultActive;
     delete document.documentElement.dataset.mhhTheme;
@@ -17165,7 +17308,7 @@
         st.setRightSidebarTab?.("vault");
       }
     });
-    for (const p of document.querySelectorAll(".mhh-wb-workflow-pill, .mhh-native-composer-hub-pill, .mhh-native-term-toggle, .mhh-native-pop-relay-btn, .mhh-voice-cluster, [data-mhh-rail-proxy], #mhh-orca-native-vault-strip")) {
+    for (const p of document.querySelectorAll(".mhh-wb-workflow-pill, .mhh-native-composer-hub-pill, .mhh-native-term-toggle, .mhh-native-pop-relay-btn, .mhh-radix-symbiotic-sep, .mhh-radix-symbiotic-item, .mhh-voice-cluster, [data-mhh-rail-proxy], #mhh-orca-native-vault-strip")) {
       p.remove();
     }
     unifiedTree.remove();
@@ -17182,7 +17325,12 @@
     toastHost.remove();
     contextMenuEl.remove();
     styleEl.remove();
-    delete window.__MHH_ORCA_PRISM_ACTIVE__;
+    if (window.__MHH_ORCA_PRISM_ACTIVE__ === ACTIVE_INSTANCE_KEY) {
+      delete window.__MHH_ORCA_PRISM_ACTIVE__;
+    }
     delete window.__MHH_ORCA_PRISM_API__;
   };
+
+  window.__MHH_ORCA_PRISM_ACTIVE__ = ACTIVE_INSTANCE_KEY;
+  instanceBootCommitted = true;
 })();
