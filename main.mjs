@@ -1049,7 +1049,7 @@ async function startEmbeddedOrcaPrism({
       .replace(/\.\/orcaNexusBridge\./g, "/panel/orcaNexusBridge.")
       .replace(
         "</head>",
-        buildLoopbackWindowOrcaShim({ delegateModalToParent: kind === "sidebar" }) + "\n</head>"
+        buildLoopbackWindowOrcaShim({ delegateModalToParent: true }) + "\n</head>"
       );
     return raw;
   }
@@ -1107,6 +1107,12 @@ async function startEmbeddedOrcaPrism({
         res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       }
       res.writeHead(204).end();
+      return;
+    }
+
+    if (pathname === "/healthz") {
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ ok: true, owner: ownerKind, pid: process.pid }));
       return;
     }
 
@@ -2631,23 +2637,38 @@ async function startEmbeddedOrcaPrism({
     } catch {}
   }
 
-  function isLiveEmbeddedOwnerInPidFile() {
+  async function isLiveEmbeddedOwnerInPidFileAsync() {
     if (!fs.existsSync(pidFile)) return false;
     try {
       const cur = JSON.parse(fs.readFileSync(pidFile, "utf8"));
-      if (cur?.owner === "embedded-plugin" && Number.isInteger(cur.pid) && cur.pid > 1 && cur.pid !== process.pid) {
+      if (
+        cur?.owner === "embedded-plugin" &&
+        Number.isInteger(cur.pid) &&
+        cur.pid > 1 &&
+        cur.pid !== process.pid &&
+        typeof cur.gatewayOrigin === "string" &&
+        /^http:\/\/127\.0\.0\.1:\d+$/.test(cur.gatewayOrigin)
+      ) {
         process.kill(cur.pid, 0);
-        return true;
+        const healthy = await new Promise((resolve) => {
+          const req = http.get(`${cur.gatewayOrigin}/healthz`, { timeout: 260 }, (res) => {
+            res.resume();
+            resolve(res.statusCode === 200);
+          });
+          req.on("timeout", () => {
+            req.destroy();
+            resolve(false);
+          });
+          req.on("error", () => resolve(false));
+        });
+        if (healthy) return true;
       }
     } catch {}
     return false;
   }
 
-  function ensurePidRecordClaimed() {
+  function writeOwnPidRecordNow() {
     if (!writePidRecord) return;
-    if (ownerKind === "standalone-daemon" && isLiveEmbeddedOwnerInPidFile()) {
-      return;
-    }
     try {
       if (fs.existsSync(pidFile)) {
         const cur = JSON.parse(fs.readFileSync(pidFile, "utf8"));
@@ -2674,7 +2695,19 @@ async function startEmbeddedOrcaPrism({
     } catch {}
   }
 
-  ensurePidRecordClaimed();
+  async function ensurePidRecordClaimedAsync() {
+    if (!writePidRecord) return;
+    if (ownerKind === "standalone-daemon" && (await isLiveEmbeddedOwnerInPidFileAsync())) {
+      return;
+    }
+    writeOwnPidRecordNow();
+  }
+
+  if (ownerKind === "embedded-plugin") {
+    writeOwnPidRecordNow();
+  } else {
+    void ensurePidRecordClaimedAsync();
+  }
 
   function readClientSourceAndHash() {
     const clientPath = resolveClientScriptPath(pluginDir);
@@ -2881,8 +2914,8 @@ async function startEmbeddedOrcaPrism({
 
   async function reconcileCdpConnectionImpl() {
     if (stopped) return { attachedCount: 0 };
-    // 若独立守护进程发现内嵌插件已正式接管 daemon.pid，则立即静默让出 CDP 控制权（不触发页面 teardown，也不触发 launchd 重启风暴）
-    if (writePidRecord && ownerKind === "standalone-daemon" && isLiveEmbeddedOwnerInPidFile()) {
+    // 若独立守护进程发现内嵌插件已正式接管 daemon.pid 且网关真实存活，则立即静默让出 CDP 控制权（不触发页面 teardown，也不触发 launchd 重启风暴）
+    if (writePidRecord && ownerKind === "standalone-daemon" && (await isLiveEmbeddedOwnerInPidFileAsync())) {
       const prevClient = browserClient;
       browserClient = null;
       if (prevClient) {
@@ -2894,7 +2927,7 @@ async function startEmbeddedOrcaPrism({
       scriptIdsByTarget.clear();
       return { attachedCount: 0, reason: "yielded_to_embedded_plugin" };
     }
-    ensurePidRecordClaimed();
+    await ensurePidRecordClaimedAsync();
     const info = readOrcaDevToolsPortInfo(effectiveUserDataDir, baseHome);
     if (!info) {
       if (autoPromptBareOrca && !bareOrcaChecked) {
@@ -4840,7 +4873,10 @@ const {
 } = require("../../src/core/gitWorkspace");
 const { buildUniversalFileDiff } = require("../../src/core/universalDocumentDiff");
 const { listDirectoryEntries, readFileTailUtf8, statToken } = require("../../src/core/fileChangeCache");
-const { materializeNaturalWorkflow } = require("../../src/core/naturalWorkflowOrchestrator");
+const {
+  materializeNaturalWorkflow,
+  materializeNaturalMemoryMerge,
+} = require("../../src/core/naturalWorkflowOrchestrator");
 const {
   ensureRustCoreDaemon,
   readOrcaDomainSessionTurnsAsync,
@@ -4858,7 +4894,12 @@ const {
 } = require("../../src/core/sessionMonitor");
 const { materializeMemory } = require("../../src/core/mergedMemory");
 const { projectTaskBoardForNexus } = require("../../src/core/taskBoardProjection");
-const { NewsBriefingService, fetchArticleExcerpt } = require("../../src/core/newsFeed");
+const {
+  NewsBriefingService,
+  fetchArticleExcerpt,
+  addSubstackSeed,
+  removeSubstackSeed,
+} = require("../../src/core/newsFeed");
 const {
   listStudioArtifacts,
   getProjectTaskBoard,
@@ -4868,8 +4909,13 @@ const {
   finishProjectTaskDispatch,
 } = require("../../src/core/studioArtifacts");
 const {
+  extractArxivId,
+  isAcademicPaperItem,
+  detectPaperDeepReadIntent,
   buildPapersWithCodeUrl,
+  queryPapersWithCodeDossier,
   buildPaperGuidedStudyPrompt,
+  buildArticleGuidedSummaryPrompt,
   writePaperDeepReadSignal,
   readPaperDeepReadSignal,
 } = require("../../src/core/papersWithCodeLoop");
@@ -5379,7 +5425,7 @@ function createOrcaHubController(orca, options = {}) {
   const pluginRoot = options.pluginRoot || path.resolve(__dirname, "..");
   const allowOrcaCli = options.allowOrcaCli !== false && baseHome === HOME;
   const registry = options.registry || new ProviderRegistry(null, { baseHome });
-  const news = options.news || new NewsBriefingService();
+  const news = options.news || new NewsBriefingService({ baseHome });
 
   const state = {
     seq: 1,
@@ -7668,71 +7714,140 @@ function createOrcaHubController(orca, options = {}) {
         break;
       }
 
+      case "addSubstackSeed": {
+        const res = addSubstackSeed(String(msg.seed || ""), baseHome);
+        outgoing.push({
+          type: "substackSeedsUpdated",
+          ok: res.ok,
+          added: res.added || null,
+          seeds: res.seeds || [],
+          error: res.error || "",
+        });
+        if (res.ok) {
+          outgoing.push(readBriefingState(true));
+          bumpState({ source: "substackSeedAdded" });
+        }
+        break;
+      }
+
+      case "removeSubstackSeed": {
+        const res = removeSubstackSeed(String(msg.seed || ""), baseHome);
+        outgoing.push({
+          type: "substackSeedsUpdated",
+          ok: true,
+          seeds: res.seeds || [],
+        });
+        outgoing.push(readBriefingState(true));
+        bumpState({ source: "substackSeedRemoved" });
+        break;
+      }
+
       case "askAiRead": {
         const item = msg.item && typeof msg.item === "object" ? msg.item : {};
         const itemId = String(msg.itemId || item.id || "");
-        const itemTitle = String(msg.title || item.title || "AI Dispatch");
-        const itemLink = String(msg.url || item.link || "");
-        const itemSummary = String(msg.summary || item.summary || "");
-        const itemSource = String(msg.sourceName || item.sourceName || "");
-        outgoing.push({ type: "aiReadStarted", itemId, harnessName: "Orca Pane" });
-        let excerpt = "";
-        if (itemLink && /^https?:\/\//i.test(itemLink)) {
-          try {
-            excerpt = await fetchArticleExcerpt(itemLink);
-          } catch {}
-        }
-        const pwcUrl = buildPapersWithCodeUrl({
-          query: itemTitle,
+        const itemTitle = String(msg.title || item.title || "AI Dispatch").trim();
+        const itemLink = String(msg.url || item.link || "").trim();
+        const itemSummary = String(msg.summary || item.summary || "").trim();
+        const itemSource = String(msg.sourceName || item.sourceName || "").trim();
+        const itemArxivUrl = String(msg.arxivUrl || item.arxivUrl || "").trim();
+        const itemPwcUrl = String(msg.pwcUrl || item.pwcUrl || "").trim();
+        const itemGithubRepo = String(msg.githubRepo || item.githubRepo || "").trim();
+        const itemCategory = String(msg.category || item.category || "").trim();
+        const itemSourceId = String(msg.sourceId || item.sourceId || "").trim();
+        const preferZh =
+          typeof msg.preferZh === "boolean"
+            ? msg.preferZh
+            : Boolean(state.hostUiContext?.lang === "zh" || /[\u4e00-\u9fff]/.test(itemTitle));
+
+        const isPaper = isAcademicPaperItem({
+          url: itemLink,
+          arxivUrl: itemArxivUrl,
+          pwcUrl: itemPwcUrl,
           title: itemTitle,
-          sourceUrl: itemLink,
-        });
-        const deepReadPrompt = buildPaperGuidedStudyPrompt({
-          title: itemTitle,
-          query: itemTitle,
-          sourceUrl: itemLink,
+          category: itemCategory,
+          sourceId: itemSourceId,
           sourceName: itemSource,
-          summary: itemSummary,
-          excerpt: excerpt ? excerpt.slice(0, 8000) : "",
-          papersWithCodeUrl: pwcUrl,
         });
-        if (allowOrcaCli !== false) {
-          try {
-            const orcaBin =
-              findBinary("orca", ["/Applications/Orca.app/Contents/Resources/bin/orca"]) || "orca";
-            const tabArgs = ["tab", "create", "--url", pwcUrl, "--focus", "--json"];
-            execFile(orcaBin, tabArgs, { timeout: 4500 }, () => {});
-          } catch {}
-        }
+
+        outgoing.push({
+          type: "aiReadStarted",
+          itemId,
+          isPaper,
+          harnessName: HARNESS_NAMES[state.activeHarness] || "Active Session",
+        });
+
+        const [excerpt, dossier] = await Promise.all([
+          itemLink && /^https?:\/\//i.test(itemLink)
+            ? fetchArticleExcerpt(itemLink).catch(() => "")
+            : Promise.resolve(""),
+          isPaper
+            ? queryPapersWithCodeDossier({
+                title: itemTitle,
+                query: itemTitle,
+                sourceUrl: itemLink,
+                arxivUrl: itemArxivUrl,
+                githubRepo: itemGithubRepo,
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        const effectiveTitle = String(dossier?.officialTitle || itemTitle).trim();
+        const finalPrompt = isPaper
+          ? buildPaperGuidedStudyPrompt({
+              title: effectiveTitle,
+              query: itemTitle,
+              sourceUrl: itemLink,
+              githubRepo: dossier?.githubRepo || itemGithubRepo,
+              sourceName: itemSource,
+              summary: itemSummary,
+              excerpt: excerpt ? excerpt.slice(0, 7500) : "",
+              papersWithCodeUrl: dossier?.pwcUrl || itemPwcUrl,
+              dossier,
+              preferZh,
+            })
+          : buildArticleGuidedSummaryPrompt({
+              title: effectiveTitle,
+              sourceUrl: itemLink,
+              sourceName: itemSource,
+              summary: itemSummary,
+              excerpt: excerpt ? excerpt.slice(0, 8000) : "",
+              preferZh,
+            });
+
+        const displayPrompt = isPaper
+          ? preferZh
+            ? `✦ 论文精讲（Papers with Code 实时检索）· 《${effectiveTitle}》${itemLink ? `\n${itemLink}` : ""}`
+            : `✦ Paper Guided Lecture (Papers with Code) · "${effectiveTitle}"${itemLink ? `\n${itemLink}` : ""}`
+          : preferZh
+            ? `✦ 文章精读与核心总结 · 《${effectiveTitle}》${itemSource ? ` (${itemSource})` : ""}${itemLink ? `\n${itemLink}` : ""}`
+            : `✦ Article Deep Summary · "${effectiveTitle}"${itemSource ? ` (${itemSource})` : ""}${itemLink ? `\n${itemLink}` : ""}`;
+
         writePaperDeepReadSignal(baseHome, {
-          title: itemTitle,
+          isPaper,
+          title: effectiveTitle,
           query: itemTitle,
           sourceUrl: itemLink,
-          papersWithCodeUrl: pwcUrl,
-          prompt: deepReadPrompt,
+          papersWithCodeUrl: dossier?.pwcUrl || itemPwcUrl,
+          prompt: finalPrompt,
           autoSend: true,
         });
-        const sent = await deliverPromptToOrcaPane({ prompt: deepReadPrompt });
-        if (sent.ok) {
-          outgoing.push({ type: "aiReadResult", itemId, ok: true, harnessName: sent.title, papersWithCodeUrl: pwcUrl });
-          toast = `Opened Papers with Code & sent Deep Read to ${sent.title}`;
-        } else {
-          outgoing.push({ type: "aiReadResult", itemId, ok: true, copied: true, papersWithCodeUrl: pwcUrl });
-          modal = {
-            kind: "sendPromptToPane",
-            title: `Deep Read · ${itemTitle}`,
-            subtitle: pwcUrl,
-            panes: state.orcaPanes,
-            prompt: deepReadPrompt,
-          };
-        }
+
+        outgoing.push({
+          type: "aiReadResult",
+          itemId,
+          ok: true,
+          isPaper,
+          harnessName: HARNESS_NAMES[state.activeHarness] || "Active Session",
+          papersWithCodeUrl: dossier?.pwcUrl || "",
+        });
         domAction = {
-          kind: "openPapersWithCodeInOrca",
-          url: pwcUrl,
-          title: itemTitle,
-          query: itemTitle,
-          prompt: deepReadPrompt,
-          autoSend: !sent.ok,
+          kind: "deliverDeepReadToStage",
+          isPaper,
+          title: effectiveTitle,
+          sourceUrl: itemLink,
+          prompt: finalPrompt,
+          displayPrompt,
+          autoSend: true,
         };
         break;
       }
@@ -7745,30 +7860,70 @@ function createOrcaHubController(orca, options = {}) {
         const attachmentPaths = Array.isArray(msg.attachmentPaths)
           ? msg.attachmentPaths.map((p) => String(p || "").trim()).filter(Boolean)
           : [];
-        const pwcUrl = buildPapersWithCodeUrl({
-          query: paperQuery,
-          title: paperTitle,
-          sourceUrl: paperUrl,
-        });
-        const guidedPrompt = buildPaperGuidedStudyPrompt({
-          title: paperTitle,
-          query: paperQuery,
-          userPrompt,
-          sourceUrl: paperUrl,
-          attachmentPaths,
-          papersWithCodeUrl: pwcUrl,
-          preferZh: Boolean(msg.preferZh),
-        });
-        if (allowOrcaCli !== false) {
-          try {
-            const orcaBin =
-              findBinary("orca", ["/Applications/Orca.app/Contents/Resources/bin/orca"]) || "orca";
-            const tabArgs = ["tab", "create", "--url", pwcUrl, "--focus", "--json"];
-            execFile(orcaBin, tabArgs, { timeout: 4500 }, () => {});
-          } catch {}
-        }
+        const preferZh =
+          typeof msg.preferZh === "boolean"
+            ? msg.preferZh
+            : Boolean(state.hostUiContext?.lang === "zh" || /[\u4e00-\u9fff]/.test(`${userPrompt} ${paperQuery}`));
+
+        const isExplicitNonPaperUrl =
+          Boolean(paperUrl && /^https?:\/\//i.test(paperUrl)) &&
+          !extractArxivId(paperUrl) &&
+          !extractArxivId(paperQuery) &&
+          !isAcademicPaperItem({ url: paperUrl, title: paperTitle });
+        const isPaper = !isExplicitNonPaperUrl;
+
+        const [excerpt, dossier] = await Promise.all([
+          paperUrl && /^https?:\/\//i.test(paperUrl)
+            ? fetchArticleExcerpt(paperUrl).catch(() => "")
+            : Promise.resolve(""),
+          isPaper
+            ? queryPapersWithCodeDossier({
+                title: paperTitle,
+                query: paperQuery,
+                sourceUrl: paperUrl,
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        const effectiveTitle = String(dossier?.officialTitle || paperTitle).trim();
+        const pwcUrl =
+          dossier?.pwcUrl ||
+          buildPapersWithCodeUrl({
+            query: paperQuery,
+            title: effectiveTitle,
+            sourceUrl: paperUrl,
+          });
+        const guidedPrompt = isPaper
+          ? buildPaperGuidedStudyPrompt({
+              title: effectiveTitle,
+              query: paperQuery,
+              userPrompt,
+              sourceUrl: paperUrl,
+              excerpt: excerpt ? excerpt.slice(0, 7500) : "",
+              attachmentPaths,
+              papersWithCodeUrl: pwcUrl,
+              dossier,
+              preferZh,
+            })
+          : buildArticleGuidedSummaryPrompt({
+              title: effectiveTitle,
+              sourceUrl: paperUrl,
+              excerpt: excerpt ? excerpt.slice(0, 8000) : "",
+              userPrompt,
+              preferZh,
+            });
+
+        const displayPrompt = isPaper
+          ? preferZh
+            ? `✦ 论文精讲（Papers with Code 实时检索）· 《${effectiveTitle}》`
+            : `✦ Paper Guided Lecture (Papers with Code) · "${effectiveTitle}"`
+          : preferZh
+            ? `✦ 文章精读与核心总结 · 《${effectiveTitle}》`
+            : `✦ Article Deep Summary · "${effectiveTitle}"`;
+
         const sig = writePaperDeepReadSignal(baseHome, {
-          title: paperTitle,
+          isPaper,
+          title: effectiveTitle,
           query: paperQuery,
           sourceUrl: paperUrl,
           attachmentPaths,
@@ -7781,17 +7936,19 @@ function createOrcaHubController(orca, options = {}) {
         outgoing.push({
           type: "paperDeepReadLaunched",
           ok: true,
+          isPaper,
           signalId: sig.id,
           papersWithCodeUrl: pwcUrl,
           prompt: guidedPrompt,
         });
         domAction = {
-          kind: "openPapersWithCodeInOrca",
-          url: pwcUrl,
-          title: paperTitle,
-          query: paperQuery,
+          kind: "deliverDeepReadToStage",
+          isPaper,
+          title: effectiveTitle,
+          sourceUrl: paperUrl,
           attachmentPaths,
           prompt: guidedPrompt,
+          displayPrompt,
           autoSend: msg.autoSend !== false,
         };
         break;
@@ -8606,54 +8763,100 @@ function createOrcaHubController(orca, options = {}) {
         }
         const effectiveProjPath = String(msg.projectPath || state.focusedProjectPath || "");
         const effectiveProjName = String(msg.projectName || "");
+        const cleanUserDisplayPrompt = String(msg.displayPrompt || prompt);
+        let effectivePromptForModel = prompt;
         let naturalWorkflow = null;
-        if (!msg.skipNaturalWorkflow && effectiveProjPath) {
+        let naturalMemoryMerge = null;
+        if (!msg.skipNaturalWorkflow) {
+          if (effectiveProjPath) {
+            try {
+              const nlRes = materializeNaturalWorkflow({
+                prompt: cleanUserDisplayPrompt,
+                currentHarness: targetHarness,
+                currentSessionId: sessionId,
+                projectPath: effectiveProjPath,
+                projectName: effectiveProjName,
+                baseHome,
+              });
+              if (nlRes?.matched) {
+                let spawnedCount = 0;
+                for (const sp of nlRes.immediateSpawns || []) {
+                  const forkRes = startParallelForkedSession({
+                    requestId: `nlwf-${crypto.randomUUID()}`,
+                    sourceHarness,
+                    parentSessionId: sessionId,
+                    parentTitle: String(msg.title || ""),
+                    targetHarness: sp.targetHarness,
+                    projectPath: effectiveProjPath,
+                    projectName: effectiveProjName,
+                    prompt: sp.prompt,
+                  });
+                  if (forkRes?.ok) {
+                    spawnedCount += 1;
+                    if (sp.taskId) {
+                      try {
+                        updateProjectTaskStatus({
+                          humanDecision: true,
+                          source: "natural-workflow",
+                          projectPath: effectiveProjPath,
+                          projectName: effectiveProjName,
+                          taskId: sp.taskId,
+                          status: "in_progress",
+                          baseHome,
+                        });
+                      } catch {}
+                    }
+                  }
+                }
+                naturalWorkflow = {
+                  goal: nlRes.goal,
+                  stepCount: (nlRes.tasks || []).length,
+                  spawnedCount,
+                };
+              }
+            } catch {}
+          }
           try {
-            const nlRes = materializeNaturalWorkflow({
-              prompt: String(msg.displayPrompt || prompt),
+            const snap = buildFullSnapshot();
+            const memRes = materializeNaturalMemoryMerge({
+              prompt: cleanUserDisplayPrompt,
               currentHarness: targetHarness,
               currentSessionId: sessionId,
               projectPath: effectiveProjPath,
               projectName: effectiveProjName,
+              sessions: snap?.hubData?.sessions || [],
               baseHome,
             });
-            if (nlRes?.matched) {
-              let spawnedCount = 0;
-              for (const sp of nlRes.immediateSpawns || []) {
-                const forkRes = startParallelForkedSession({
-                  requestId: `nlwf-${crypto.randomUUID()}`,
-                  sourceHarness,
-                  parentSessionId: sessionId,
-                  parentTitle: String(msg.title || ""),
-                  targetHarness: sp.targetHarness,
-                  projectPath: effectiveProjPath,
-                  projectName: effectiveProjName,
-                  prompt: sp.prompt,
-                });
-                if (forkRes?.ok) {
-                  spawnedCount += 1;
-                  if (sp.taskId) {
-                    try {
-                      updateProjectTaskStatus({
-                        humanDecision: true,
-                        source: "natural-workflow",
-                        projectPath: effectiveProjPath,
-                        projectName: effectiveProjName,
-                        taskId: sp.taskId,
-                        status: "in_progress",
-                        baseHome,
-                      });
-                    } catch {}
-                  }
-                }
+            if (memRes?.matched) {
+              if (memRes.injectedContextBlock) {
+                effectivePromptForModel = `${memRes.injectedContextBlock}\n\n${effectivePromptForModel}`;
               }
-              naturalWorkflow = {
-                goal: nlRes.goal,
-                stepCount: (nlRes.tasks || []).length,
-                spawnedCount,
+              naturalMemoryMerge = {
+                mergedCount: memRes.mergedCount || 0,
+                vendors: memRes.vendors || [],
               };
             }
           } catch {}
+          if (!/Papers with Code/i.test(effectivePromptForModel)) {
+            try {
+              const paperIntent = detectPaperDeepReadIntent({ text: cleanUserDisplayPrompt });
+              if (paperIntent.strongIntent && paperIntent.query) {
+                const dossier = await queryPapersWithCodeDossier({
+                  query: paperIntent.query,
+                  title: paperIntent.query,
+                }).catch(() => null);
+                if (dossier && (dossier.abstract || dossier.arxivId || dossier.githubRepo)) {
+                  effectivePromptForModel = buildPaperGuidedStudyPrompt({
+                    title: dossier.officialTitle || paperIntent.query,
+                    query: paperIntent.query,
+                    userPrompt: effectivePromptForModel,
+                    dossier,
+                    preferZh: /[\u4e00-\u9fff]/.test(cleanUserDisplayPrompt),
+                  });
+                }
+              }
+            } catch {}
+          }
         }
         const started = startInPlaceInspectorTurn({
           requestId,
@@ -8664,8 +8867,8 @@ function createOrcaHubController(orca, options = {}) {
           projectName: effectiveProjName,
           title: String(msg.title || ""),
           filePath: String(msg.filePath || ""),
-          prompt,
-          displayPrompt: String(msg.displayPrompt || prompt),
+          prompt: effectivePromptForModel,
+          displayPrompt: cleanUserDisplayPrompt,
           modelId: String(msg.modelId || ""),
           thinkingEffort: String(msg.thinkingEffort || ""),
           fastMode: typeof msg.fastMode === "boolean" ? msg.fastMode : undefined,
@@ -8676,9 +8879,10 @@ function createOrcaHubController(orca, options = {}) {
           type: "inspectorTurnStarted",
           ...started,
           ...(naturalWorkflow ? { naturalWorkflow } : {}),
+          ...(naturalMemoryMerge ? { naturalMemoryMerge } : {}),
         });
-        if (naturalWorkflow) {
-          bumpState({ source: "naturalWorkflowMaterialized" });
+        if (naturalWorkflow || naturalMemoryMerge) {
+          bumpState({ source: naturalWorkflow ? "naturalWorkflowMaterialized" : "naturalMemoryMerged" });
         }
         break;
       }
@@ -9562,6 +9766,9 @@ function createOrcaHubController(orca, options = {}) {
       case "importDroppedPathsIntoProject":
       case "openSetup":
       case "saveOrcaHubSettings":
+      case "addSubstackSeed":
+      case "removeSubstackSeed":
+      case "askAiRead":
       case "launchPaperDeepRead":
       case "openProjectMemory":
       case "openProjectSharedMemory":
@@ -12066,7 +12273,7 @@ module.exports = {
   "package.json": {
     deps: {},
     factory: function (exports, require, module, __filename, __dirname) {
-module.exports = {"name":"multi-harness-hub","displayName":"Multi-Harness Hub (Antigravity · Codex · Claude)","description":"Organize Codex, Claude Code and Antigravity chats by project in VS Code. Browse shared files, review changes and carry decisions between assistants.","version":"2.8.7","publisher":"open-harness","license":"MIT","repository":{"type":"git","url":"https://github.com/La5zY/multi-harness-hub.git"},"homepage":"https://github.com/La5zY/multi-harness-hub#readme","bugs":{"url":"https://github.com/La5zY/multi-harness-hub/issues"},"icon":"media/hub-icon.png","galleryBanner":{"color":"#15181e","theme":"dark"},"qna":"marketplace","capabilities":{"untrustedWorkspaces":{"supported":"limited","description":"Local AI CLI execution, MCP server sync, and Git worktree creation require a trusted local workspace."},"virtualWorkspaces":{"supported":false,"description":"Multi-Harness Hub reads local Antigravity, Codex, and Claude Code SQLite/JSONL stores on disk."}},"keywords":["ai","agent","antigravity","codex","claude-code","mcp","harness","workbench","multi-agent","liquid-glass"],"engines":{"vscode":"^1.96.0"},"categories":["AI","Chat","SCM Providers","Themes"],"activationEvents":["onStartupFinished","onView:antigravity.panel","onCustomEditor:antigravity.artifactEditor","onCommand:antigravity.panel.focus","onCommand:antigravity.openConversation","onCommand:antigravity.startNewConversation","onView:harnessHub.sessionsView","onView:harnessHub.sideDropzone.antigravity","onView:harnessHub.sideDropzone.codex","onView:harnessHub.sideDropzone.claude"],"main":"./src/extension.js","scripts":{"build":"node scripts/package-vsix.js","build:rust":"node scripts/build-rust.js","build:orca":"node scripts/build-orca-plugin.js","check:orca":"node scripts/build-orca-plugin.js --check","export:orca-repo":"node scripts/export-orca-standalone-repo.js","deploy:orca":"node orca/prism/installOrcaPrism.js","orca:prism":"node orca/prism/installOrcaPrism.js","test":"node test/hub.test.js","deploy":"node scripts/deploy.js --yes --with-glass --sync-mcp","deploy:cli":"node scripts/deploy.js --cli","deploy:glass":"node scripts/deploy.js --yes --with-glass","doctor":"node scripts/deploy.js --doctor","install:local":"bash install.sh --yes","vscode:prepublish":"npm test","vscode:uninstall":"node ./src/uninstall.js","package:marketplace":"node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && npx --yes @vscode/vsce package --out dist/","publish:marketplace":"npx --yes @vscode/vsce publish"},"contributes":{"themes":[{"id":"Liquid Glass Dark","label":"Liquid Glass Dark","uiTheme":"vs-dark","path":"./themes/liquid-glass-dark.json"},{"id":"Liquid Glass Light","label":"Liquid Glass Light","uiTheme":"vs","path":"./themes/liquid-glass-light.json"}],"icons":{"hub-standalone-refresh":{"description":"Refresh sessions in the Hub standalone workspace","default":"refresh"}},"views":{"explorer":[{"type":"webview","id":"harnessHub.sessionsView","name":"Agent Sessions","visibility":"visible"}],"antigravity-sidebar":[{"type":"webview","id":"harnessHub.sideDropzone.antigravity","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasAntigravityExt","visibility":"visible"}],"codexSecondaryViewContainer":[{"type":"webview","id":"harnessHub.sideDropzone.codex","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasCodexExt","visibility":"visible"}],"claude-sidebar-secondary":[{"type":"webview","id":"harnessHub.sideDropzone.claude","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasClaudeExt","visibility":"visible"}]},"customEditors":[{"viewType":"harnessHub.htmlBrowserPreview","displayName":"HTML Browser Mode (Multi-Harness Hub)","selector":[{"filenamePattern":"*.html"},{"filenamePattern":"*.htm"}],"priority":"default"}],"commands":[{"command":"harnessHub.omniSearch","title":"Harness Hub: Omni-Search (Chats, Files & Projects)","icon":"$(search)"},{"command":"harnessHub.openWelcome","title":"Harness Hub: Open AI Briefing & Papers with Code","icon":"$(globe)"},{"command":"harnessHub.orchestrateAgents","title":"Harness Hub: Quick Orchestrate & Omni-Search","icon":"$(sparkle)"},{"command":"harnessHub.quickSwitch","title":"Harness Hub: Switch Flagship Model / Harness"},{"command":"harnessHub.setupWorkbench","title":"Harness Hub: Setup & Environment Check"},{"command":"harnessHub.switchAntigravity","title":"Harness Hub: Switch to Antigravity"},{"command":"harnessHub.switchCodex","title":"Harness Hub: Switch to Codex"},{"command":"harnessHub.switchClaude","title":"Harness Hub: Switch to Claude Code"},{"command":"harnessHub.mergeSessionHistories","title":"Harness Hub: Merge Histories…"},{"command":"harnessHub.viewMergedHistory","title":"Harness Hub: View Merged History"},{"command":"harnessHub.viewMergedMemory","title":"Harness Hub: View Merged Memory"},{"command":"harnessHub.dissolveHistoryGroup","title":"Harness Hub: Dissolve History Group"},{"command":"harnessHub.refreshSessions","title":"Harness Hub: Refresh Projects & Conversations","icon":"$(hub-standalone-refresh)"},{"command":"harnessHub.reviewGitDiff","title":"Harness Hub: Review Current Git Diff with Active AI"},{"command":"harnessHub.sendSelectionToAi","title":"Harness Hub: Annotate Selection & Send to Active AI"},{"command":"harnessHub.collaborateOnResource","title":"Harness Hub: Continue / Handoff / Branch / Analyze with Any Agent…"},{"command":"harnessHub.openProjectMemory","title":"Harness Hub: Open Project Shared Memory (AGENTS · CLAUDE · Sessions)"},{"command":"harnessHub.useAsProject","title":"Harness Hub: Show or Add as Project…","enablement":"isWorkspaceTrusted"},{"command":"harnessHub.newIsolatedWorktree","title":"Harness Hub: New Isolated Agent Worktree"},{"command":"harnessHub.syncMcpAndRules","title":"Harness Hub: Sync MCP Servers & Global Rules"},{"command":"harnessHub.cleanOrphanedRecords","title":"Harness Hub: Clean Orphaned Projects & Sessions"},{"command":"harnessHub.askSideQuestion","title":"Harness Hub: Ask Ephemeral Side Question (/side)"},{"command":"harnessHub.previewAttachments","title":"Harness Hub: Preview Attachments…","icon":"$(open-preview)"},{"command":"harnessHub.attachFilesToSideChat","title":"Harness Hub: Attach Files or Folders to Active Side Chat…","icon":"$(attach)"},{"command":"harnessHub.enableLiquidGlass","title":"Harness Hub: Enable Liquid Glass Frosted Translucency & Auto Sunrise/Sunset Themes","icon":"$(color-mode)"},{"command":"harnessHub.toggleFrostedGlassTheme","title":"Harness Hub: Switch Theme Skin Mode (Auto Adapt / Frosted Glass / Native Theme)","icon":"$(symbol-color)"},{"command":"harnessHub.reloadWorkbench","title":"Harness Hub: Reload Window to Apply Updates","icon":"$(debug-restart)"}],"menus":{"view/title":[{"command":"harnessHub.refreshSessions","when":"view == harnessHub.sessionsView && harnessHub.isStandaloneWorkspace","group":"navigation"}],"explorer/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"7_modification@97"},{"command":"harnessHub.previewAttachments","when":"resourceScheme == file","group":"7_modification@97"},{"command":"harnessHub.attachFilesToSideChat","when":"resourceScheme == file","group":"7_modification@98"},{"command":"harnessHub.collaborateOnResource","group":"7_modification@99"}],"editor/context":[{"command":"harnessHub.sendSelectionToAi","when":"editorHasSelection","group":"9_cutcopypaste@98"},{"command":"harnessHub.collaborateOnResource","group":"9_cutcopypaste@99"}],"editor/title/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"1_open@98"},{"command":"harnessHub.collaborateOnResource","group":"1_open@99"}]},"keybindings":[{"command":"harnessHub.omniSearch","key":"ctrl+alt+p","mac":"cmd+alt+p"},{"command":"harnessHub.quickSwitch","key":"ctrl+shift+h","mac":"cmd+shift+h"},{"command":"harnessHub.openWelcome","key":"ctrl+alt+h","mac":"cmd+alt+h"},{"command":"harnessHub.sendSelectionToAi","key":"ctrl+alt+k","mac":"cmd+alt+k","when":"editorTextFocus"},{"command":"harnessHub.attachFilesToSideChat","key":"ctrl+alt+a","mac":"cmd+alt+a"},{"command":"harnessHub.sessionsView.focus","key":"ctrl+shift+e","mac":"cmd+shift+e","when":"config.harnessHub.takeOverPrimarySidebar"}],"configuration":{"title":"Multi-Harness Hub","properties":{"harnessHub.showWelcomeOnStartup":{"type":"boolean","default":true,"description":"Automatically show the Global AI Briefing & Papers with Code desk in the center pane when VS Code has zero open code editors."},"harnessHub.customFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Optional extra RSS/Atom feed URLs appended to the Global AI Briefing."},"harnessHub.launchMode":{"type":"string","default":"auto","enum":["auto","extension","terminal","desktop"],"enumDescriptions":["Auto: prefer VS Code Side Chat extension, fall back to integrated CLI terminal or Desktop app.","Extension: open inside VS Code Side Chat extension (fall back to CLI if missing).","Terminal CLI: always launch/resume via agy / codex / claude inside VS Code integrated terminal.","Desktop App: open the vendor's standalone Desktop application."],"description":"Default launch target when switching harnesses or opening a conversation."},"harnessHub.enabledHarnesses":{"type":"array","default":["antigravity","codex","claude"],"items":{"type":"string","enum":["antigravity","codex","claude"]},"description":"Enabled AI harnesses shown in Agent Sessions."},"harnessHub.hideAutomatedReviews":{"type":"boolean","default":true,"description":"Hide automated background Codex review threads (e.g. codex-auto-review / Guardian review) from the conversation list."},"harnessHub.maxSessionsPerHarness":{"type":"number","default":50,"minimum":5,"maximum":200,"description":"Maximum number of recent conversations loaded per harness."},"harnessHub.worktreeSharedPaths":{"type":"array","default":["node_modules",".venv","venv"],"items":{"type":"string"},"scope":"machine","description":"Only these local paths are linked to the original repository. Changes affect both folders. Use [] for no links. Add @orca to trust the repository's Orca shared list. Environment files require explicit opt-in."},"harnessHub.autoPromptReload":{"type":"boolean","default":true,"description":"Automatically pop up a 'Reload Window' confirmation dialog whenever Multi-Harness Hub is updated, deployed via CLI, or MCP / global harness configs are modified."},"harnessHub.autoReaderMode":{"type":"boolean","default":true,"description":"Globally open Markdown (.md) in rendered Reading Mode, HTML (.html/.htm) in Browser Mode, PDF (.pdf) in PDF Preview, and code files in the standard Code Editor across all workspaces and sessions."},"harnessHub.takeOverPrimarySidebar":{"type":"boolean","default":true,"description":"Automatically focus Agent Sessions inside VS Code's primary Explorer sidebar on startup and bind Cmd+Shift+E / Ctrl+Shift+E directly to Agent Sessions."},"harnessHub.autoMountStandaloneWorkspace":{"type":"boolean","default":true,"description":"Automatically mount a neutral standalone scratch workspace (~/.multi-harness-hub/Conversations) when VS Code starts with no folder open so Codex, Antigravity, and Claude Code can send standalone messages and attach files without requiring a project folder."},"harnessHub.autoFollowSystemTheme":{"type":"boolean","default":true,"description":"Automatically follow OS sunrise/sunset appearance (Liquid Glass Light by day, Liquid Glass Dark by night) without IDE restarts."},"harnessHub.frostedGlassTheme":{"type":"string","default":"auto","enum":["auto","frosted","adaptive"],"enumDescriptions":["Auto: render Liquid Glass mist when using Liquid Glass themes, and automatically adapt to any other selected theme's palette while preserving all Hub UI/UX features.","Frosted Glass: keep signature Liquid Glass mist & translucent accents active.","Adaptive Host Theme: purely inherit the active color theme's palette tokens with zero frosted-glass color tint overrides."],"description":"Decouple Multi-Harness Hub's Frosted Glass palette from core workbench & UI/UX features."},"harnessHub.finderFileDrops":{"type":"string","scope":"application","enum":["codex","all","off"],"default":"all","enumDescriptions":["Codex Side Chat only","Codex, Claude Code and Antigravity Side Chat","Disable automatic Finder detection"],"description":"With Liquid Glass on macOS, prepare the chat drop area for files dragged directly from Finder. A local helper checks the drag type while a supported panel is visible. Files are read only after you drop them on Hub."}}}}};
+module.exports = {"name":"multi-harness-hub","displayName":"Multi-Harness Hub (Antigravity · Codex · Claude)","description":"Organize Codex, Claude Code and Antigravity chats by project in VS Code. Browse shared files, review changes and carry decisions between assistants.","version":"2.8.8","publisher":"open-harness","license":"MIT","repository":{"type":"git","url":"https://github.com/La5zY/multi-harness-hub.git"},"homepage":"https://github.com/La5zY/multi-harness-hub#readme","bugs":{"url":"https://github.com/La5zY/multi-harness-hub/issues"},"icon":"media/hub-icon.png","galleryBanner":{"color":"#15181e","theme":"dark"},"qna":"marketplace","capabilities":{"untrustedWorkspaces":{"supported":"limited","description":"Local AI CLI execution, MCP server sync, and Git worktree creation require a trusted local workspace."},"virtualWorkspaces":{"supported":false,"description":"Multi-Harness Hub reads local Antigravity, Codex, and Claude Code SQLite/JSONL stores on disk."}},"keywords":["ai","agent","antigravity","codex","claude-code","mcp","harness","workbench","multi-agent","liquid-glass"],"engines":{"vscode":"^1.96.0"},"categories":["AI","Chat","SCM Providers","Themes"],"activationEvents":["onStartupFinished","onView:antigravity.panel","onCustomEditor:antigravity.artifactEditor","onCommand:antigravity.panel.focus","onCommand:antigravity.openConversation","onCommand:antigravity.startNewConversation","onView:harnessHub.sessionsView","onView:harnessHub.sideDropzone.antigravity","onView:harnessHub.sideDropzone.codex","onView:harnessHub.sideDropzone.claude"],"main":"./src/extension.js","scripts":{"build":"node scripts/package-vsix.js","build:rust":"node scripts/build-rust.js","build:orca":"node scripts/build-orca-plugin.js","build:theme":"node scripts/build-theme-plugins.js","deploy:theme":"node scripts/build-theme-plugins.js --install","check:orca":"node scripts/build-orca-plugin.js --check","export:orca-repo":"node scripts/export-orca-standalone-repo.js","deploy:orca":"node orca/prism/installOrcaPrism.js","orca:prism":"node orca/prism/installOrcaPrism.js","test":"node test/hub.test.js","deploy":"node scripts/deploy.js --yes --no-glass --sync-mcp","deploy:cli":"node scripts/deploy.js --cli --no-glass","deploy:glass":"node scripts/deploy.js --yes --with-glass","doctor":"node scripts/deploy.js --doctor","install:local":"bash install.sh --yes","vscode:prepublish":"npm test","vscode:uninstall":"node ./src/uninstall.js","package:marketplace":"node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && npx --yes @vscode/vsce package --out dist/","publish:marketplace":"npx --yes @vscode/vsce publish"},"contributes":{"icons":{"hub-standalone-refresh":{"description":"Refresh sessions in the Hub standalone workspace","default":"refresh"}},"views":{"explorer":[{"type":"webview","id":"harnessHub.sessionsView","name":"Agent Sessions","visibility":"visible"}],"antigravity-sidebar":[{"type":"webview","id":"harnessHub.sideDropzone.antigravity","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasAntigravityExt","visibility":"visible"}],"codexSecondaryViewContainer":[{"type":"webview","id":"harnessHub.sideDropzone.codex","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasCodexExt","visibility":"visible"}],"claude-sidebar-secondary":[{"type":"webview","id":"harnessHub.sideDropzone.claude","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasClaudeExt","visibility":"visible"}]},"customEditors":[{"viewType":"harnessHub.htmlBrowserPreview","displayName":"HTML Browser Mode (Multi-Harness Hub)","selector":[{"filenamePattern":"*.html"},{"filenamePattern":"*.htm"}],"priority":"default"}],"commands":[{"command":"harnessHub.omniSearch","title":"Harness Hub: Omni-Search (Chats, Files & Projects)","icon":"$(search)"},{"command":"harnessHub.openWelcome","title":"Harness Hub: Open AI Briefing & Papers with Code","icon":"$(globe)"},{"command":"harnessHub.orchestrateAgents","title":"Harness Hub: Quick Orchestrate & Omni-Search","icon":"$(sparkle)"},{"command":"harnessHub.quickSwitch","title":"Harness Hub: Switch Flagship Model / Harness"},{"command":"harnessHub.setupWorkbench","title":"Harness Hub: Setup & Environment Check"},{"command":"harnessHub.switchAntigravity","title":"Harness Hub: Switch to Antigravity"},{"command":"harnessHub.switchCodex","title":"Harness Hub: Switch to Codex"},{"command":"harnessHub.switchClaude","title":"Harness Hub: Switch to Claude Code"},{"command":"harnessHub.mergeSessionHistories","title":"Harness Hub: Merge Histories…"},{"command":"harnessHub.viewMergedHistory","title":"Harness Hub: View Merged History"},{"command":"harnessHub.viewMergedMemory","title":"Harness Hub: View Merged Memory"},{"command":"harnessHub.dissolveHistoryGroup","title":"Harness Hub: Dissolve History Group"},{"command":"harnessHub.refreshSessions","title":"Harness Hub: Refresh Projects & Conversations","icon":"$(hub-standalone-refresh)"},{"command":"harnessHub.reviewGitDiff","title":"Harness Hub: Review Current Git Diff with Active AI"},{"command":"harnessHub.sendSelectionToAi","title":"Harness Hub: Annotate Selection & Send to Active AI"},{"command":"harnessHub.collaborateOnResource","title":"Harness Hub: Continue / Handoff / Branch / Analyze with Any Agent…"},{"command":"harnessHub.openProjectMemory","title":"Harness Hub: Open Project Shared Memory (AGENTS · CLAUDE · Sessions)"},{"command":"harnessHub.useAsProject","title":"Harness Hub: Show or Add as Project…","enablement":"isWorkspaceTrusted"},{"command":"harnessHub.newIsolatedWorktree","title":"Harness Hub: New Isolated Agent Worktree"},{"command":"harnessHub.syncMcpAndRules","title":"Harness Hub: Sync MCP Servers & Global Rules"},{"command":"harnessHub.cleanOrphanedRecords","title":"Harness Hub: Clean Orphaned Projects & Sessions"},{"command":"harnessHub.askSideQuestion","title":"Harness Hub: Ask Ephemeral Side Question (/side)"},{"command":"harnessHub.previewAttachments","title":"Harness Hub: Preview Attachments…","icon":"$(open-preview)"},{"command":"harnessHub.attachFilesToSideChat","title":"Harness Hub: Attach Files or Folders to Active Side Chat…","icon":"$(attach)"},{"command":"harnessHub.reloadWorkbench","title":"Harness Hub: Reload Window to Apply Updates","icon":"$(debug-restart)"}],"menus":{"view/title":[{"command":"harnessHub.refreshSessions","when":"view == harnessHub.sessionsView && harnessHub.isStandaloneWorkspace","group":"navigation"}],"explorer/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"7_modification@97"},{"command":"harnessHub.previewAttachments","when":"resourceScheme == file","group":"7_modification@97"},{"command":"harnessHub.attachFilesToSideChat","when":"resourceScheme == file","group":"7_modification@98"},{"command":"harnessHub.collaborateOnResource","group":"7_modification@99"}],"editor/context":[{"command":"harnessHub.sendSelectionToAi","when":"editorHasSelection","group":"9_cutcopypaste@98"},{"command":"harnessHub.collaborateOnResource","group":"9_cutcopypaste@99"}],"editor/title/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"1_open@98"},{"command":"harnessHub.collaborateOnResource","group":"1_open@99"}]},"keybindings":[{"command":"harnessHub.omniSearch","key":"ctrl+alt+p","mac":"cmd+alt+p"},{"command":"harnessHub.quickSwitch","key":"ctrl+shift+h","mac":"cmd+shift+h"},{"command":"harnessHub.openWelcome","key":"ctrl+alt+h","mac":"cmd+alt+h"},{"command":"harnessHub.sendSelectionToAi","key":"ctrl+alt+k","mac":"cmd+alt+k","when":"editorTextFocus"},{"command":"harnessHub.attachFilesToSideChat","key":"ctrl+alt+a","mac":"cmd+alt+a"},{"command":"harnessHub.sessionsView.focus","key":"ctrl+shift+e","mac":"cmd+shift+e","when":"config.harnessHub.takeOverPrimarySidebar"}],"configuration":{"title":"Multi-Harness Hub","properties":{"harnessHub.showWelcomeOnStartup":{"type":"boolean","default":true,"description":"Automatically show the Global AI Briefing & Papers with Code desk in the center pane when VS Code has zero open code editors."},"harnessHub.customFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Optional extra RSS/Atom feed URLs appended to the Global AI Briefing."},"harnessHub.launchMode":{"type":"string","default":"auto","enum":["auto","extension","terminal","desktop"],"enumDescriptions":["Auto: prefer VS Code Side Chat extension, fall back to integrated CLI terminal or Desktop app.","Extension: open inside VS Code Side Chat extension (fall back to CLI if missing).","Terminal CLI: always launch/resume via agy / codex / claude inside VS Code integrated terminal.","Desktop App: open the vendor's standalone Desktop application."],"description":"Default launch target when switching harnesses or opening a conversation."},"harnessHub.enabledHarnesses":{"type":"array","default":["antigravity","codex","claude"],"items":{"type":"string","enum":["antigravity","codex","claude"]},"description":"Enabled AI harnesses shown in Agent Sessions."},"harnessHub.hideAutomatedReviews":{"type":"boolean","default":true,"description":"Hide automated background Codex review threads (e.g. codex-auto-review / Guardian review) from the conversation list."},"harnessHub.maxSessionsPerHarness":{"type":"number","default":50,"minimum":5,"maximum":200,"description":"Maximum number of recent conversations loaded per harness."},"harnessHub.worktreeSharedPaths":{"type":"array","default":["node_modules",".venv","venv"],"items":{"type":"string"},"scope":"machine","description":"Only these local paths are linked to the original repository. Changes affect both folders. Use [] for no links. Add @orca to trust the repository's Orca shared list. Environment files require explicit opt-in."},"harnessHub.autoPromptReload":{"type":"boolean","default":true,"description":"Automatically pop up a 'Reload Window' confirmation dialog whenever Multi-Harness Hub is updated, deployed via CLI, or MCP / global harness configs are modified."},"harnessHub.autoReaderMode":{"type":"boolean","default":true,"description":"Globally open Markdown (.md) in rendered Reading Mode, HTML (.html/.htm) in Browser Mode, PDF (.pdf) in PDF Preview, and code files in the standard Code Editor across all workspaces and sessions."},"harnessHub.takeOverPrimarySidebar":{"type":"boolean","default":true,"description":"Automatically focus Agent Sessions inside VS Code's primary Explorer sidebar on startup and bind Cmd+Shift+E / Ctrl+Shift+E directly to Agent Sessions."},"harnessHub.autoMountStandaloneWorkspace":{"type":"boolean","default":true,"description":"Automatically mount a neutral standalone scratch workspace (~/.multi-harness-hub/Conversations) when VS Code starts with no folder open so Codex, Antigravity, and Claude Code can send standalone messages and attach files without requiring a project folder."},"harnessHub.substackFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Substack handles (e.g. @interconnects or your own Substack handle) or Substack RSS URLs merged into the dedicated Substack section of AI Briefing across VS Code & Orca."},"harnessHub.finderFileDrops":{"type":"string","scope":"application","enum":["codex","all","off"],"default":"all","enumDescriptions":["Codex Side Chat only","Codex, Claude Code and Antigravity Side Chat","Disable automatic Finder detection"],"description":"With Liquid Glass on macOS, prepare the chat drop area for files dragged directly from Finder. A local helper checks the drag type while a supported panel is visible. Files are read only after you drop them on Hub."}}}}};
 
     }
   },
@@ -25807,7 +26014,7 @@ module.exports = {
     }
   },
   "src/core/naturalWorkflowOrchestrator.js": {
-    deps: {"./taskBoard":"src/core/taskBoard.js","./projectMemory":"src/core/projectMemory.js","./workspacePaths":"src/core/workspacePaths.js"},
+    deps: {"./taskBoard":"src/core/taskBoard.js","./projectMemory":"src/core/projectMemory.js","./sessionGroups":"src/core/sessionGroups.js","./workspacePaths":"src/core/workspacePaths.js"},
     factory: function (exports, require, module, __filename, __dirname) {
 /**
  * [ZH] 零配置自然语言多智能体工作流编排引擎（跨 Orca 与 VS Code 共享核心）
@@ -25820,9 +26027,15 @@ module.exports = {
  */
 "use strict";
 
+const fs = require("node:fs");
 const { getProjectTaskBoard, proposeGoalTaskDag, updateProjectTaskStatus } = require("./taskBoard");
-const { syncProjectSharedMemory, recordProjectCoordinationEvent } = require("./projectMemory");
-const { HOME } = require("./workspacePaths");
+const {
+  resolveProjectMemoryPaths,
+  syncProjectSharedMemory,
+  recordProjectCoordinationEvent,
+} = require("./projectMemory");
+const { readGroupsForNavigation, mergeSessionGroups } = require("./sessionGroups");
+const { HOME, isSafeSessionId } = require("./workspacePaths");
 
 const HARNESS_PATTERNS = [
   { id: "codex", label: "Codex", re: /\b(?:codex|openai|gpt(?:-[0-9a-z.]+)?|astra)\b/i },
@@ -26079,9 +26292,187 @@ function materializeNaturalWorkflow({
   };
 }
 
+const MEMORY_MERGE_TRIGGER_RE =
+  /(?:(?:合并|融合|汇总|同步|整合|拉取|继承|串联|对齐)[^。；;\n]{0,28}(?:记忆|上下文|历史对话|对话记忆|memory|context)|(?:记忆|上下文|memory|context)[^。；;\n]{0,20}(?:合并|融合|同步|整合|对齐)|\b(?:merge|fuse|combine|consolidate|unify|sync)\b[^.;\n]{0,36}\b(?:memory|memories|context|history)\b)/i;
+
+const CROSS_VENDOR_SCOPE_RE =
+  /(?:跨厂|跨模型|多模型|各厂|所有模型|其他模型|刚才|之前|\bcross[- ]?(?:model|vendor|agent|harness)\b|\ball\s+(?:models|agents|vendors)\b|\b(?:codex|openai|gpt|astra|claude|anthropic|sonnet|opus|antigravity|agy|gemini)\b)/i;
+
+/**
+ * 识别单会话内通过自然语言发起的「跨厂商/跨模型记忆合并与上下文融合」指令
+ * Detect in-session natural-language requests to merge cross-vendor memory & conversation context
+ */
+function parseNaturalMemoryMergeIntent(rawPrompt, { currentHarness = "antigravity" } = {}) {
+  const text = String(rawPrompt || "").trim();
+  if (!text || text.length < 4 || text.length > 6000) return null;
+  const userParagraph = text
+    .split(/\n(?:## Attached Files|<prior_conversation_context|<cross_vendor_merged_memory|```)/)[0]
+    .trim();
+  if (!userParagraph) return null;
+  if (!MEMORY_MERGE_TRIGGER_RE.test(userParagraph) || !CROSS_VENDOR_SCOPE_RE.test(userParagraph)) {
+    return null;
+  }
+
+  const mentionedHarnesses = [];
+  for (const h of HARNESS_PATTERNS) {
+    if (h.re.test(userParagraph)) mentionedHarnesses.push(h.id);
+  }
+  const peerHarnesses =
+    mentionedHarnesses.length > 0
+      ? [...new Set(mentionedHarnesses)]
+      : ["antigravity", "codex", "claude"].filter((id) => id !== currentHarness);
+
+  return {
+    matched: true,
+    targetHarnesses: peerHarnesses,
+    includeAllVendors: mentionedHarnesses.length === 0,
+    clause: userParagraph.slice(0, 160),
+  };
+}
+
+/**
+ * 在单一会话内自动执行跨厂商记忆合并（持久化合组 + 同步 `SHARED_MEMORY.md` + 生成注入当前对话的跨模型记忆胶囊）
+ * Materialize natural-language cross-vendor memory merge into `sessionGroups` + `SHARED_MEMORY.md` and return an injectable context block
+ */
+function materializeNaturalMemoryMerge({
+  prompt = "",
+  currentHarness = "antigravity",
+  currentSessionId = "",
+  projectPath = "",
+  projectName = "",
+  sessions = [],
+  baseHome = HOME,
+} = {}) {
+  const parsed = parseNaturalMemoryMergeIntent(prompt, { currentHarness });
+  if (!parsed) return { matched: false, mergedCount: 0, vendors: [], injectedContextBlock: "" };
+
+  const normProj = String(projectPath || "").replace(/\/+$/, "").toLowerCase();
+  const targetSet = new Set(parsed.targetHarnesses);
+  const allSessions = Array.isArray(sessions) ? sessions : [];
+
+  const candidateSessions = allSessions
+    .filter((s) => {
+      if (!s || !s.id || !s.harness) return false;
+      if (s.harness === currentHarness && s.id === currentSessionId) return false;
+      if (!parsed.includeAllVendors && !targetSet.has(s.harness)) return false;
+      if (normProj) {
+        const sp = String(s.projectPath || "").replace(/\/+$/, "").toLowerCase();
+        if (sp && sp !== normProj) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+    .slice(0, 6);
+
+  const validTargetKey =
+    /^(?:antigravity|codex|claude)$/.test(currentHarness) &&
+    currentSessionId &&
+    !String(currentSessionId).startsWith("orca-") &&
+    isSafeSessionId(currentSessionId)
+      ? `${currentHarness}:${currentSessionId}`
+      : "";
+
+  const validSourceKeys = candidateSessions
+    .filter(
+      (s) =>
+        /^(?:antigravity|codex|claude)$/.test(s.harness) &&
+        !String(s.id).startsWith("orca-") &&
+        isSafeSessionId(s.id)
+    )
+    .map((s) => `${s.harness}:${s.id}`)
+    .filter((k) => k !== validTargetKey);
+
+  if (validTargetKey && validSourceKeys.length > 0) {
+    try {
+      mergeSessionGroups(validTargetKey, validSourceKeys, baseHome, { mergedAt: Date.now() });
+    } catch {}
+  }
+
+  let sharedMemExcerpt = "";
+  let sharedMemoryPath = "";
+  if (projectPath) {
+    try {
+      recordProjectCoordinationEvent(
+        projectPath,
+        {
+          intent: "merge",
+          targetKind: "memory",
+          targetLabel: projectName || "Cross-Vendor Memory",
+          fromHarness: [...new Set(candidateSessions.map((s) => s.harness))].join("+") || parsed.targetHarnesses.join("+"),
+          toHarness: currentHarness,
+          note: `In-session natural-language cross-vendor memory merge (${candidateSessions.length} peer session(s))`,
+        },
+        { projectName, baseHome }
+      );
+      const memSync = syncProjectSharedMemory({ projectPath, projectName, baseHome });
+      sharedMemoryPath = String(memSync?.memoryFile || "");
+    } catch {}
+    try {
+      const paths = resolveProjectMemoryPaths(projectPath, { projectName, baseHome });
+      const mf = sharedMemoryPath || paths?.memoryFile || "";
+      if (mf && fs.existsSync(mf)) {
+        sharedMemExcerpt = fs.readFileSync(mf, "utf8").trim().slice(0, 2600);
+      }
+    } catch {}
+  }
+
+  const groupNotes = [];
+  try {
+    const groups = readGroupsForNavigation(baseHome);
+    for (const g of groups) {
+      const keys = [g.targetKey, ...(g.sourceKeys || [])];
+      if (
+        (validTargetKey && keys.includes(validTargetKey)) ||
+        validSourceKeys.some((k) => keys.includes(k))
+      ) {
+        for (const entry of g.memory || []) {
+          if (entry?.text) {
+            groupNotes.push(`- [${String(entry.kind || "note").toUpperCase()}] ${entry.text}`);
+          }
+        }
+      }
+    }
+  } catch {}
+
+  const sessionDigestLines = candidateSessions.map((s) => {
+    const summaryBit = String(s.summary || s.latestFocus || "").replace(/\s+/g, " ").trim().slice(0, 220);
+    const filesBit = Array.isArray(s.files) && s.files.length > 0
+      ? ` · Files: ${s.files.slice(0, 5).map((f) => f.name || f.path).join(", ")}`
+      : "";
+    return `- [${String(s.harness || "").toUpperCase()}] "${s.title || s.id}"${summaryBit ? ` — ${summaryBit}` : ""}${filesBit}`;
+  });
+
+  const blockParts = [
+    "<cross_vendor_merged_memory>",
+    `Merged Cross-Model Context (${[...new Set([currentHarness, ...candidateSessions.map((s) => s.harness), ...parsed.targetHarnesses])].join(" ⇄ ")}):`,
+  ];
+  if (sessionDigestLines.length > 0) {
+    blockParts.push("## Peer Vendor Sessions", ...sessionDigestLines);
+  }
+  if (groupNotes.length > 0) {
+    blockParts.push("## Distilled Decisions & Constraints", ...groupNotes.slice(0, 14));
+  }
+  if (sharedMemExcerpt) {
+    blockParts.push("## Project SHARED_MEMORY.md Snapshot", sharedMemExcerpt);
+  }
+  blockParts.push("</cross_vendor_merged_memory>");
+
+  const hasPayload = sessionDigestLines.length > 0 || groupNotes.length > 0 || Boolean(sharedMemExcerpt);
+  return {
+    matched: true,
+    mergedCount: candidateSessions.length,
+    mergedKeys: validSourceKeys,
+    vendors: [...new Set(candidateSessions.map((s) => s.harness))],
+    sharedMemoryPath,
+    injectedContextBlock: hasPayload ? blockParts.join("\n") : "",
+  };
+}
+
 module.exports = {
   parseNaturalWorkflowIntent,
   materializeNaturalWorkflow,
+  parseNaturalMemoryMergeIntent,
+  materializeNaturalMemoryMerge,
 };
 
 
@@ -26109,12 +26500,129 @@ const {
 
 const CACHE_DIR = path.join(HOME, ".multi-harness-hub");
 const CACHE_FILE = path.join(CACHE_DIR, "ai-briefing-cache.json");
+const SUBSTACK_SEEDS_FILE = path.join(CACHE_DIR, "substack-feeds.json");
 // 后台静默刷新的缓存保鲜窗口（30 分钟）
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const BRIEFING_SCHEMA_VERSION = 4;
 
-// 严格精选的高信噪比全球 AI 信源（前沿实验室 / 产业深度 / 学术突破 / 独立专栏）
-// Curated high-signal global AI sources spanning frontier labs, industry, papers, and independent writers
+// 将用户输入的 Substack 账号（如 `@handle`、`handle`、`https://substack.com/@handle`、`https://handle.substack.com` 或自定义域名）统一归一化为合法的 RSS 订阅源对象
+function normalizeSubstackFeedSpec(rawInput = "") {
+  const raw = String(rawInput || "").trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      const host = u.hostname.toLowerCase();
+      if (host === "substack.com" || host === "www.substack.com") {
+        const handleMatch = u.pathname.match(/^\/@([a-z0-9_-]+)/i);
+        if (handleMatch?.[1]) {
+          const h = handleMatch[1].toLowerCase();
+          return {
+            handle: `@${h}`,
+            name: `@${h} · Substack`,
+            url: `https://${h}.substack.com/feed`,
+          };
+        }
+      }
+      if (host.endsWith(".substack.com")) {
+        const sub = host.slice(0, -".substack.com".length);
+        return {
+          handle: `@${sub}`,
+          name: `${sub} · Substack`,
+          url: `https://${host}/feed`,
+        };
+      }
+      const cleanPath = u.pathname.replace(/\/+$/, "");
+      const feedUrl = /\/(?:feed|rss|atom)(?:\.xml)?$/i.test(cleanPath) ? u.href : `${u.origin}/feed`;
+      return {
+        handle: host.replace(/^www\./, ""),
+        name: host.replace(/^www\./, ""),
+        url: feedUrl,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const cleanHandle = raw
+    .replace(/^@+/, "")
+    .replace(/\.substack\.com.*$/i, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .toLowerCase();
+  if (!cleanHandle) return null;
+  return {
+    handle: `@${cleanHandle}`,
+    name: `@${cleanHandle} · Substack`,
+    url: `https://${cleanHandle}.substack.com/feed`,
+  };
+}
+
+function readSubstackSeeds(baseHome = HOME) {
+  const fp = baseHome === HOME ? SUBSTACK_SEEDS_FILE : path.join(baseHome, ".multi-harness-hub", "substack-feeds.json");
+  try {
+    if (!fs.existsSync(fp)) return [];
+    const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.feeds) ? parsed.feeds : [];
+    const seen = new Set();
+    const out = [];
+    for (const entry of list) {
+      const spec = normalizeSubstackFeedSpec(typeof entry === "string" ? entry : entry?.url || entry?.handle || "");
+      if (spec && !seen.has(spec.url)) {
+        seen.add(spec.url);
+        out.push({
+          ...spec,
+          ...(typeof entry === "object" && entry?.name ? { name: String(entry.name) } : {}),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function saveSubstackSeeds(seeds = [], baseHome = HOME) {
+  const fp = baseHome === HOME ? SUBSTACK_SEEDS_FILE : path.join(baseHome, ".multi-harness-hub", "substack-feeds.json");
+  const seen = new Set();
+  const normalized = [];
+  for (const entry of Array.isArray(seeds) ? seeds : []) {
+    const spec = normalizeSubstackFeedSpec(typeof entry === "string" ? entry : entry?.url || entry?.handle || "");
+    if (spec && !seen.has(spec.url)) {
+      seen.add(spec.url);
+      normalized.push({
+        ...spec,
+        ...(typeof entry === "object" && entry?.name ? { name: String(entry.name) } : {}),
+      });
+    }
+  }
+  fs.mkdirSync(path.dirname(fp), { recursive: true, mode: 0o700 });
+  atomicWriteTextSync(fp, JSON.stringify({ feeds: normalized }, null, 2) + "\n", { defaultMode: 0o600 });
+  return normalized;
+}
+
+function addSubstackSeed(rawInput, baseHome = HOME) {
+  const spec = normalizeSubstackFeedSpec(rawInput);
+  if (!spec) return { ok: false, seeds: readSubstackSeeds(baseHome) };
+  const cur = readSubstackSeeds(baseHome);
+  if (!cur.some((s) => s.url === spec.url)) {
+    cur.unshift(spec);
+  }
+  return { ok: true, added: spec, seeds: saveSubstackSeeds(cur, baseHome) };
+}
+
+function removeSubstackSeed(rawInput, baseHome = HOME) {
+  const target = String(rawInput || "").trim().toLowerCase();
+  const spec = normalizeSubstackFeedSpec(rawInput);
+  const cur = readSubstackSeeds(baseHome);
+  const next = cur.filter(
+    (s) =>
+      s.url.toLowerCase() !== target &&
+      s.handle.toLowerCase() !== target &&
+      (!spec || s.url !== spec.url)
+  );
+  return { ok: true, seeds: saveSubstackSeeds(next, baseHome) };
+}
+
+// 严格精选的高信噪比全球 AI 信源（前沿实验室 / 学术论文 / Substack 独立专栏 / 工程声音）
 const DEFAULT_SOURCES = [
   // ---- 产业与前沿实验室 / Industry & Frontier Labs ----
   {
@@ -26158,16 +26666,6 @@ const DEFAULT_SOURCES = [
     url: "https://openai.com/news/rss.xml",
   },
   {
-    id: "semianalysis",
-    name: "SemiAnalysis",
-    category: "industry",
-    rubric: "Compute & Infra",
-    type: "rss",
-    weight: 1.26,
-    maxItems: 4,
-    url: "https://www.semianalysis.com/feed",
-  },
-  {
     id: "mit-tr",
     name: "MIT Tech Review",
     category: "industry",
@@ -26185,19 +26683,9 @@ const DEFAULT_SOURCES = [
     category: "research",
     rubric: "Paper + Code",
     type: "hf-papers",
-    weight: 1.24,
-    maxItems: 10,
+    weight: 1.26,
+    maxItems: 12,
     url: "https://huggingface.co/api/daily_papers?limit=18",
-  },
-  {
-    id: "pwc-github-org",
-    name: "Papers with Code · GitHub",
-    category: "pwc",
-    rubric: "PwC Open-Source",
-    type: "pwc-github-org",
-    weight: 1.22,
-    maxItems: 6,
-    url: "https://api.github.com/orgs/paperswithcode/repos?per_page=14&sort=updated",
   },
   {
     id: "hf-blog",
@@ -26220,67 +26708,109 @@ const DEFAULT_SOURCES = [
     url: "https://lilianweng.github.io/index.xml",
   },
 
-  // ---- 独立深度观察与 Substack / Independent Voices & Substack ----
+  // ---- Substack 深度专栏（独立一级栏目）/ Substack Publications ----
+  {
+    id: "semianalysis",
+    name: "SemiAnalysis",
+    category: "substack",
+    rubric: "Substack · Infra",
+    type: "rss",
+    weight: 1.26,
+    maxItems: 5,
+    url: "https://www.semianalysis.com/feed",
+  },
   {
     id: "ahead-of-ai",
     name: "Ahead of AI · Sebastian Raschka",
-    category: "voices",
-    rubric: "Architecture",
+    category: "substack",
+    rubric: "Substack · Architecture",
     type: "rss",
     weight: 1.22,
-    maxItems: 4,
+    maxItems: 5,
     url: "https://magazine.sebastianraschka.com/feed",
   },
   {
     id: "interconnects",
     name: "Interconnects · Nathan Lambert",
-    category: "voices",
-    rubric: "Models & RL",
+    category: "substack",
+    rubric: "Substack · Post-Training",
     type: "rss",
-    weight: 1.2,
-    maxItems: 4,
+    weight: 1.22,
+    maxItems: 5,
     url: "https://www.interconnects.ai/feed",
-  },
-  {
-    id: "one-useful-thing",
-    name: "One Useful Thing · Ethan Mollick",
-    category: "voices",
-    rubric: "Adoption",
-    type: "rss",
-    weight: 1.15,
-    maxItems: 3,
-    url: "https://www.oneusefulthing.org/feed",
   },
   {
     id: "import-ai",
     name: "Import AI · Jack Clark",
-    category: "voices",
-    rubric: "Dispatch",
+    category: "substack",
+    rubric: "Substack · Dispatch",
     type: "rss",
-    weight: 1.16,
-    maxItems: 3,
+    weight: 1.18,
+    maxItems: 4,
     url: "https://importai.substack.com/feed",
   },
   {
     id: "latent-space",
     name: "Latent Space",
-    category: "voices",
-    rubric: "AI Engineering",
+    category: "substack",
+    rubric: "Substack · AI Eng",
     type: "rss",
-    weight: 1.12,
-    maxItems: 4,
+    weight: 1.16,
+    maxItems: 5,
     url: "https://www.latent.space/feed",
   },
+  {
+    id: "one-useful-thing",
+    name: "One Useful Thing · Ethan Mollick",
+    category: "substack",
+    rubric: "Substack · Frontier",
+    type: "rss",
+    weight: 1.15,
+    maxItems: 4,
+    url: "https://www.oneusefulthing.org/feed",
+  },
+  {
+    id: "dwarkesh",
+    name: "Dwarkesh Patel",
+    category: "substack",
+    rubric: "Substack · Dialogues",
+    type: "rss",
+    weight: 1.18,
+    maxItems: 4,
+    url: "https://www.dwarkesh.com/feed",
+  },
+
+  // ---- 独立工程与研究声音 / Independent Engineering Voices ----
   {
     id: "simon-willison",
     name: "Simon Willison",
     category: "voices",
     rubric: "Engineering",
     type: "rss",
-    weight: 1.06,
-    maxItems: 3,
+    weight: 1.1,
+    maxItems: 4,
     aiKeywordFilter: true,
     url: "https://simonwillison.net/atom/everything/",
+  },
+  {
+    id: "chip-huyen",
+    name: "Chip Huyen",
+    category: "voices",
+    rubric: "AI Systems",
+    type: "rss",
+    weight: 1.16,
+    maxItems: 3,
+    url: "https://huyenchip.com/feed.xml",
+  },
+  {
+    id: "eugene-yan",
+    name: "Eugene Yan",
+    category: "voices",
+    rubric: "Applied AI",
+    type: "rss",
+    weight: 1.14,
+    maxItems: 3,
+    url: "https://eugeneyan.com/rss/",
   },
 ];
 
@@ -27026,26 +27556,66 @@ function writeDiskCache(edition) {
   } catch {}
 }
 
-// 合并内置高信噪比全球 AI 信源与用户在设置中自定义的 RSS/Atom 订阅源
-function buildSourceList(customFeeds = []) {
+// 合并内置高信噪比全球 AI 信源、用户 Substack 种子订阅与自定义 RSS/Atom 订阅源
+function buildEffectiveFeedsPayload(customFeeds = [], substackFeeds = [], baseHome = HOME) {
+  const diskSubstack = readSubstackSeeds(baseHome);
+  const mergedSubstackMap = new Map();
+  for (const s of diskSubstack) mergedSubstackMap.set(s.url, s);
+  if (Array.isArray(substackFeeds)) {
+    for (const raw of substackFeeds) {
+      const spec = normalizeSubstackFeedSpec(raw);
+      if (spec && !mergedSubstackMap.has(spec.url)) mergedSubstackMap.set(spec.url, spec);
+    }
+  }
+  const substackSeeds = [...mergedSubstackMap.values()];
+  const feedsKey =
+    substackSeeds.length === 0
+      ? JSON.stringify(customFeeds || [])
+      : JSON.stringify({ custom: customFeeds || [], substack: substackSeeds.map((s) => s.url) });
+  return { substackSeeds, feedsKey };
+}
+
+function buildSourceList(customFeeds = [], substackSeeds = []) {
   const list = [...DEFAULT_SOURCES];
+  const seenUrls = new Set(list.map((s) => s.url.toLowerCase()));
+
+  if (Array.isArray(substackSeeds)) {
+    for (let i = 0; i < substackSeeds.length; i++) {
+      const seed = substackSeeds[i];
+      if (!seed?.url || seenUrls.has(seed.url.toLowerCase())) continue;
+      seenUrls.add(seed.url.toLowerCase());
+      list.unshift({
+        id: `substack-seed-${i}`,
+        name: seed.name || seed.handle || "Substack",
+        category: "substack",
+        rubric: "My Substack",
+        type: "rss",
+        weight: 1.34,
+        maxItems: 8,
+        url: seed.url,
+      });
+    }
+  }
+
   if (Array.isArray(customFeeds)) {
     for (let i = 0; i < customFeeds.length; i++) {
       const raw = customFeeds[i];
       const url = typeof raw === "string" ? raw.trim() : String(raw?.url || "").trim();
-      if (!url.startsWith("http")) continue;
+      if (!url.startsWith("http") || seenUrls.has(url.toLowerCase())) continue;
+      seenUrls.add(url.toLowerCase());
       let host = "Custom Feed";
       try {
         host = new URL(url).hostname.replace(/^www\./, "");
       } catch {}
+      const isSubstackUrl = /substack\.com/i.test(url);
       list.push({
         id: `custom-${i}`,
         name: (typeof raw === "object" && raw.name) || host,
-        category: (typeof raw === "object" && raw.category) || "voices",
-        rubric: (typeof raw === "object" && raw.rubric) || "Custom Feed",
+        category: (typeof raw === "object" && raw.category) || (isSubstackUrl ? "substack" : "voices"),
+        rubric: (typeof raw === "object" && raw.rubric) || (isSubstackUrl ? "Substack" : "Custom Feed"),
         type: "rss",
-        weight: 1.15,
-        maxItems: 4,
+        weight: isSubstackUrl ? 1.24 : 1.15,
+        maxItems: isSubstackUrl ? 6 : 4,
         url,
       });
     }
@@ -27054,8 +27624,9 @@ function buildSourceList(customFeeds = []) {
 }
 
 // 抓取信源、补全头图并提炼趋势，交给当前订阅对应的请求决定是否保存。
-async function fetchLiveBriefing({ customFeeds = [], previousImageCache = {} } = {}) {
-  const sources = buildSourceList(customFeeds);
+async function fetchLiveBriefing({ customFeeds = [], substackFeeds = [], previousImageCache = {}, baseHome = HOME } = {}) {
+  const { substackSeeds, feedsKey } = buildEffectiveFeedsPayload(customFeeds, substackFeeds, baseHome);
+  const sources = buildSourceList(customFeeds, substackSeeds);
   const ogCache = { ...previousImageCache };
 
   const settled = await Promise.allSettled(
@@ -27130,7 +27701,8 @@ async function fetchLiveBriefing({ customFeeds = [], previousImageCache = {} } =
   return {
     schemaVersion: BRIEFING_SCHEMA_VERSION,
     updatedAt: Date.now(),
-    feedsKey: JSON.stringify(customFeeds || []),
+    feedsKey,
+    substackSeeds,
     sourceCount: okSources,
     totalSources: sources.length,
     trends,
@@ -27141,41 +27713,53 @@ async function fetchLiveBriefing({ customFeeds = [], previousImageCache = {} } =
 
 class NewsBriefingService {
   // 初始化每日 AI 情报服务（维护内存快照与并发请求去重锁）
-  constructor() {
+  constructor(options = {}) {
+    this._baseHome = options.baseHome || HOME;
     this._memoryEdition = null;
     this._inFlight = null;
   }
 
   // 切换订阅后只复用同一组来源的缓存。无来源标记的历史缓存限默认订阅使用。
-  getCachedEdition(customFeeds = []) {
-    const key = JSON.stringify(customFeeds || []);
+  getCachedEdition(customFeeds = [], substackFeeds = []) {
+    const { substackSeeds, feedsKey: key } = buildEffectiveFeedsPayload(customFeeds, substackFeeds, this._baseHome);
     if (this._inFlight?.key !== key) this._inFlight = null;
-    this._memoryEdition ||= readDiskCache();
-    return (this._memoryEdition?.feedsKey ?? "[]") === key ? this._memoryEdition : null;
+    this._memoryEdition ||= this._baseHome === HOME ? readDiskCache() : null;
+    if ((this._memoryEdition?.feedsKey ?? "[]") === key && this._memoryEdition) {
+      this._memoryEdition.substackSeeds = substackSeeds;
+      return this._memoryEdition;
+    }
+    return null;
   }
 
   // 检查缓存简报是否仍在有效期内且自定义订阅源配置未发生变化
-  isFresh(edition, customFeeds = []) {
+  isFresh(edition, customFeeds = [], substackFeeds = []) {
     if (!edition || !edition.updatedAt) return false;
     if (edition.schemaVersion !== BRIEFING_SCHEMA_VERSION) return false;
-    if ((edition.feedsKey ?? "[]") !== JSON.stringify(customFeeds || [])) return false;
+    const { feedsKey } = buildEffectiveFeedsPayload(customFeeds, substackFeeds, this._baseHome);
+    if ((edition.feedsKey ?? "[]") !== feedsKey) return false;
     return Date.now() - edition.updatedAt < CACHE_TTL_MS;
   }
 
   // 获取最新一期 AI 简报（未过期直接复用缓存，过期或强制刷新时合并并发请求抓取全网信源）
-  async getEdition({ force = false, customFeeds = [] } = {}) {
-    const cached = this.getCachedEdition(customFeeds);
-    if (!force && this.isFresh(cached, customFeeds)) return cached;
+  async getEdition({ force = false, customFeeds = [], substackFeeds = [] } = {}) {
+    const cached = this.getCachedEdition(customFeeds, substackFeeds);
+    if (!force && this.isFresh(cached, customFeeds, substackFeeds)) return cached;
 
-    if (this._inFlight) return this._inFlight.promise;
-    const request = { key: JSON.stringify(customFeeds || []) };
+    const { feedsKey } = buildEffectiveFeedsPayload(customFeeds, substackFeeds, this._baseHome);
+    if (this._inFlight && this._inFlight.key === feedsKey) return this._inFlight.promise;
+    const request = { key: feedsKey };
     this._inFlight = request;
-    request.promise = fetchLiveBriefing({ customFeeds, previousImageCache: cached?.ogCache || {} })
-      .then(edition => {
+    request.promise = fetchLiveBriefing({
+      customFeeds,
+      substackFeeds,
+      previousImageCache: cached?.ogCache || {},
+      baseHome: this._baseHome,
+    })
+      .then((edition) => {
         if (!edition.items.length) return cached || edition;
         if (this._inFlight === request) {
           this._memoryEdition = edition;
-          writeDiskCache(edition);
+          if (this._baseHome === HOME) writeDiskCache(edition);
         }
         return edition;
       })
@@ -27188,6 +27772,11 @@ class NewsBriefingService {
 
 module.exports = {
   NewsBriefingService,
+  normalizeSubstackFeedSpec,
+  readSubstackSeeds,
+  saveSubstackSeeds,
+  addSubstackSeed,
+  removeSubstackSeed,
   decodeEntities,
   stripHtmlToText,
   isLowSignalNoise,
@@ -27470,13 +28059,12 @@ module.exports = {
     deps: {"./fileStore":"src/core/fileStore.js"},
     factory: function (exports, require, module, __filename, __dirname) {
 /**
- * [ZH] 全局 `Papers with Code` (`https://paperswithcode.co`) 闭环论文精读与导读引擎：
- * - 统一服务于 VS Code 与 Orca 的每日 AI 简报 `✦ Deep Read`、任意会话内的论文学习意图识别（含本地 PDF/论文附件）与 MCP `@paper:` 协议；
- * - 在中央工作区直接拉起 `https://paperswithcode.co` 对应检索/论文页，同时向当前会话激活模型自动填充并发送结构化带读提示词。
+ * [ZH] 智能「学术论文 Papers with Code 闭环精讲」与「技术文章/Substack 会话内精读总结」双路路由引擎：
+ * - 自动区分「学术论文（arXiv / HF Papers / OpenReview / PDF）」与「普通技术博客 / 实验室动态 / Substack 专栏」；
+ * - 若为论文：后台实时并发查询 Papers with Code、Hugging Face Papers、arXiv API 与关联官方代码仓 README，生成带真实论文检索档案与代码映射的结构化带读讲义，直接发入当前主界面活跃会话，并严格遵循「中文问中文答、英文问英文答」；
+ * - 若为文章/Substack：抓取全文正文，直接发入当前主界面活跃会话由 AI 提炼核心论点与关键细节，绝不误跳 Papers with Code 或复制剪贴板。
  *
- * [EN] Global `Papers with Code` (`https://paperswithcode.co`) closed-loop Paper Deep-Read engine:
- * - Powers AI Briefing `✦ Deep Read`, in-session paper-study intent detection (including uploaded PDF/paper attachments), and MCP `@paper:` handles across VS Code & Orca;
- * - Opens `https://paperswithcode.co` directly in the Center Workspace while auto-filling and auto-sending the structured guided study prompt to the active session's model.
+ * [EN] Intelligent Dual-Route Deep-Read Engine (Academic Paper `Papers with Code` Dossier vs General Article/Substack In-Session Summary)
  */
 "use strict";
 
@@ -27488,7 +28076,6 @@ const { atomicWriteTextSync } = require("./fileStore");
 const PAPERS_WITH_CODE_ORIGIN = "https://paperswithcode.co";
 const PAPERS_WITH_CODE_GITHUB_ORG_URL = "https://github.com/orgs/paperswithcode/repositories?type=all";
 
-// Papers with Code 官方 GitHub 开源仓库生态目录（离线可用，且支持与在线 GitHub Org API 实时合并）
 const PWC_OFFICIAL_REPOSITORIES = Object.freeze([
   {
     name: "paperswithcode-data",
@@ -27496,35 +28083,7 @@ const PWC_OFFICIAL_REPOSITORIES = Object.freeze([
     url: "https://github.com/paperswithcode/paperswithcode-data",
     language: "Dataset · JSON",
     stars: 3900,
-    summary:
-      "Official CC-BY-SA machine-readable dump of Papers with Code: paper-to-code repository links, evaluation tables, SOTA leaderboards, methods, and datasets.",
-  },
-  {
-    name: "galai",
-    fullName: "paperswithcode/galai",
-    url: "https://github.com/paperswithcode/galai",
-    language: "Python · PyTorch",
-    stars: 2100,
-    summary:
-      "GALACTICA scientific large language model inference & tokenization toolkit trained on scientific papers, LaTeX equations, code repositories, and knowledge bases.",
-  },
-  {
-    name: "axcell",
-    fullName: "paperswithcode/axcell",
-    url: "https://github.com/paperswithcode/axcell",
-    language: "Python · ML",
-    stars: 820,
-    summary:
-      "Automatic machine-learning leaderboard and experimental result extraction pipeline from arXiv LaTeX and PDF scientific papers.",
-  },
-  {
-    name: "sota-extractor",
-    fullName: "paperswithcode/sota-extractor",
-    url: "https://github.com/paperswithcode/sota-extractor",
-    language: "Python · NLP",
-    stars: 460,
-    summary:
-      "Automated state-of-the-art (SOTA) benchmark table, Task-Dataset-Metric tuple, and evaluation score extraction engine.",
+    summary: "Machine-readable paper-to-code links, SOTA leaderboards, methods, and datasets.",
   },
   {
     name: "paperswithcode-client",
@@ -27532,30 +28091,16 @@ const PWC_OFFICIAL_REPOSITORIES = Object.freeze([
     url: "https://github.com/paperswithcode/paperswithcode-client",
     language: "Python · SDK",
     stars: 530,
-    summary:
-      "Official programmatic Python API client for querying Papers with Code papers, repositories, tasks, datasets, methods, and SOTA evaluations.",
-  },
-  {
-    name: "sota-table-annotations",
-    fullName: "paperswithcode/sota-table-annotations",
-    url: "https://github.com/paperswithcode/sota-table-annotations",
-    language: "Benchmark · JSON",
-    stars: 210,
-    summary:
-      "Annotated Task-Dataset-Metric ground-truth evaluation tables across computer vision, NLP, reasoning, and systems ML.",
+    summary: "Programmatic API client for Papers with Code papers, repositories, tasks, and evaluations.",
   },
 ]);
 
-// 提取文本或路径中的 arXiv 论文编号（如 `2510.03215` 或 `2510.03215v2`）
-// Extract arXiv paper ID (e.g. `2510.03215` or `2510.03215v2`) from text, URL, or filename
 function extractArxivId(input = "") {
   const raw = String(input || "");
   const m = raw.match(/(?:arxiv(?:\.org\/(?:abs|pdf|html)\/|:)\s*|\b)(\d{4}\.\d{4,5})(?:v\d+)?\b/i);
   return m ? m[1] : "";
 }
 
-// 从文件名中清洗出适合检索论文标题或编号的干净关键词
-// Clean a local PDF/TeX/Markdown filename into a clean searchable paper query
 function cleanPaperStemFromPath(filePath = "") {
   const base = path.basename(String(filePath || "")).replace(/\.(?:pdf|tex|bib|md|txt)$/i, "");
   const arxiv = extractArxivId(base);
@@ -27567,8 +28112,42 @@ function cleanPaperStemFromPath(filePath = "") {
     .trim();
 }
 
-// 识别用户消息与已挂载附件是否表达了「带读/精读/学习论文」意图，并提取最佳检索词
-// Detect whether a user prompt + attachments express a paper-study intent and extract the best search query
+/**
+ * 精准判断简报条目或链接是否为学术论文（而非实验室新闻、Substack 专栏或普通技术博客）
+ * Accurately classify whether an item/URL is an academic research paper vs a general article/blog/Substack post
+ */
+function isAcademicPaperItem(item = {}) {
+  if (!item || typeof item !== "object") return false;
+  if (item.forcePaper === true) return true;
+  if (item.forceArticle === true) return false;
+
+  const url = String(item.url || item.sourceUrl || "").trim();
+  const arxivUrl = String(item.arxivUrl || "").trim();
+  const title = String(item.title || item.query || "").trim();
+  const sourceId = String(item.sourceId || "").trim().toLowerCase();
+  const category = String(item.category || "").trim().toLowerCase();
+  const sourceName = String(item.sourceName || "").trim().toLowerCase();
+
+  if (category === "substack" || /substack\.com|interconnects\.ai|semianalysis\.com|sebastianraschka\.com|oneusefulthing\.org|latent\.space|dwarkesh\.com/i.test(url)) {
+    return Boolean(extractArxivId(url) || extractArxivId(arxivUrl));
+  }
+  if (extractArxivId(url) || extractArxivId(arxivUrl) || extractArxivId(title)) return true;
+  if (sourceId === "hf-papers" || Boolean(item.pwcUrl)) return true;
+  if (
+    /^https?:\/\/(?:[\w-]+\.)?(?:arxiv\.org|openreview\.net|aclanthology\.org|paperswithcode\.co(?:m)?|semanticscholar\.org|proceedings\.neurips\.cc|proceedings\.mlr\.press|iclr\.cc|jmlr\.org)\//i.test(
+      url
+    ) ||
+    /^https?:\/\/huggingface\.co\/papers\//i.test(url) ||
+    /\.pdf(?:[?#].*)?$/i.test(url)
+  ) {
+    return true;
+  }
+  if (/huggingface\s+papers|arxiv|openreview|acl\s+anthology|neurips|icml|iclr/i.test(sourceName)) {
+    return true;
+  }
+  return false;
+}
+
 function detectPaperDeepReadIntent({ text = "", attachments = [] } = {}) {
   const cleanText = String(text || "").trim();
   const attList = Array.isArray(attachments) ? attachments : [];
@@ -27647,8 +28226,6 @@ function detectPaperDeepReadIntent({ text = "", attachments = [] } = {}) {
   };
 }
 
-// 构造 `https://paperswithcode.co` 中央工作区目标 URL（携带查询词自动直达检索结果页，无查询词打开主页）
-// Build target `https://paperswithcode.co` URL for the Center Workspace browser
 function buildPapersWithCodeUrl({ query = "", title = "", sourceUrl = "" } = {}) {
   const cleanUrl = String(sourceUrl || "").trim();
   if (/^https?:\/\/(?:www\.)?paperswithcode\.co(?:m)?(\/.*)?$/i.test(cleanUrl)) {
@@ -27662,8 +28239,225 @@ function buildPapersWithCodeUrl({ query = "", title = "", sourceUrl = "" } = {})
   return `${PAPERS_WITH_CODE_ORIGIN}/search?q_meta=&q_type=&q=${encodeURIComponent(effectiveQuery)}`;
 }
 
-// 生成自动填入并自动发送给当前会话激活模型的结构化「论文 + 代码闭环带读」提示词
-// Build structured guided study prompt auto-filled and auto-dispatched to the active session's model
+async function defaultFetchText(url, timeoutMs = 2600, maxBytes = 180 * 1024) {
+  if (!url || !/^https?:\/\//i.test(url) || typeof globalThis.fetch !== "function") return "";
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const resp = await globalThis.fetch(url, {
+      signal: ac.signal,
+      headers: {
+        "User-Agent": "Multi-Harness-Hub/2.8 (Research Assistant)",
+        Accept: "application/json, application/atom+xml, text/plain, text/html, */*",
+      },
+    });
+    if (!resp.ok) return "";
+    const txt = await resp.text();
+    return txt.length > maxBytes ? txt.slice(0, maxBytes) : txt;
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseArxivAtomEntries(xml = "") {
+  if (!xml) return [];
+  const entries = [];
+  const re = /<entry>([\s\S]*?)<\/entry>/gi;
+  for (const m of xml.matchAll(re)) {
+    const block = m[1] || "";
+    const idUrl = (block.match(/<id>([\s\S]*?)<\/id>/i)?.[1] || "").trim();
+    const title = (block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || "").replace(/\s+/g, " ").trim();
+    const summary = (block.match(/<summary>([\s\S]*?)<\/summary>/i)?.[1] || "").replace(/\s+/g, " ").trim();
+    const published = (block.match(/<published>([\s\S]*?)<\/published>/i)?.[1] || "").slice(0, 10);
+    const authors = [...block.matchAll(/<author>\s*<name>([\s\S]*?)<\/name>/gi)]
+      .map((a) => a[1].trim())
+      .filter(Boolean)
+      .slice(0, 6);
+    if (title) {
+      entries.push({
+        arxivId: extractArxivId(idUrl),
+        url: idUrl,
+        title,
+        summary,
+        published,
+        authors,
+      });
+    }
+  }
+  return entries;
+}
+
+/**
+ * 后台并发查询 Papers with Code API、Hugging Face Papers API、arXiv API 与关联代码仓库 README，汇总真实论文与代码档案
+ * Query Papers with Code, Hugging Face Papers, arXiv, and linked GitHub README in parallel to build a rich paper+code dossier
+ */
+async function queryPapersWithCodeDossier({
+  title = "",
+  query = "",
+  sourceUrl = "",
+  arxivUrl = "",
+  githubRepo = "",
+  fetchTextFn = defaultFetchText,
+} = {}) {
+  const arxivId =
+    extractArxivId(arxivUrl) ||
+    extractArxivId(sourceUrl) ||
+    extractArxivId(query) ||
+    extractArxivId(title);
+  const searchTerm = String(query || title || arxivId || "").replace(/\s+/g, " ").trim();
+
+  const dossier = {
+    arxivId,
+    officialTitle: String(title || query || "").trim(),
+    authors: [],
+    abstract: "",
+    pwcUrl: buildPapersWithCodeUrl({ query: searchTerm, title, sourceUrl }),
+    githubRepo: String(githubRepo || "").trim(),
+    githubStars: 0,
+    tasks: [],
+    relatedPapers: [],
+    repoReadmeExcerpt: "",
+  };
+
+  if (!searchTerm && !arxivId) return dossier;
+
+  const pwcApiUrl = arxivId
+    ? `https://paperswithcode.com/api/v1/papers/?arxiv_id=${encodeURIComponent(arxivId)}`
+    : `https://paperswithcode.com/api/v1/papers/?q=${encodeURIComponent(searchTerm)}&items_per_page=3`;
+  const hfApiUrl = arxivId
+    ? `https://huggingface.co/api/papers/${encodeURIComponent(arxivId)}`
+    : `https://huggingface.co/api/papers/search?q=${encodeURIComponent(searchTerm)}`;
+  const arxivApiUrl = arxivId
+    ? `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(arxivId)}`
+    : `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(searchTerm)}&max_results=3`;
+
+  const [pwcRaw, hfRaw, arxivRaw] = await Promise.all([
+    fetchTextFn(pwcApiUrl, 2400).catch(() => ""),
+    fetchTextFn(hfApiUrl, 2400).catch(() => ""),
+    fetchTextFn(arxivApiUrl, 2600).catch(() => ""),
+  ]);
+
+  let pwcPaperId = "";
+  if (pwcRaw && pwcRaw.trim().startsWith("{")) {
+    try {
+      const pwcJson = JSON.parse(pwcRaw);
+      const results = Array.isArray(pwcJson?.results) ? pwcJson.results : [];
+      if (results[0]) {
+        const top = results[0];
+        pwcPaperId = String(top.id || "");
+        if (top.title && !dossier.officialTitle) dossier.officialTitle = top.title;
+        if (top.abstract && top.abstract.length > dossier.abstract.length) dossier.abstract = top.abstract;
+        if (top.url_abs && !dossier.arxivId) dossier.arxivId = extractArxivId(top.url_abs);
+        if (Array.isArray(top.authors) && top.authors.length > 0) dossier.authors = top.authors.slice(0, 6);
+        if (top.id) dossier.pwcUrl = `${PAPERS_WITH_CODE_ORIGIN}/paper/${top.id}`;
+        for (const rel of results.slice(1, 3)) {
+          if (rel?.title) {
+            dossier.relatedPapers.push({
+              title: rel.title,
+              arxivId: extractArxivId(rel.url_abs || ""),
+              url: rel.url_abs || (rel.id ? `${PAPERS_WITH_CODE_ORIGIN}/paper/${rel.id}` : ""),
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (hfRaw && (hfRaw.trim().startsWith("{") || hfRaw.trim().startsWith("["))) {
+    try {
+      const parsed = JSON.parse(hfRaw);
+      const candidates = Array.isArray(parsed) ? parsed.map((x) => x?.paper || x) : [parsed?.paper || parsed];
+      const primary = candidates.find((c) => c && (c.title || c.summary)) || null;
+      if (primary) {
+        if (primary.id && !dossier.arxivId) dossier.arxivId = extractArxivId(primary.id) || String(primary.id);
+        if (primary.title && !dossier.officialTitle) dossier.officialTitle = primary.title;
+        if (primary.summary && primary.summary.length > dossier.abstract.length) dossier.abstract = primary.summary;
+        if (!dossier.githubRepo && primary.githubRepo) dossier.githubRepo = String(primary.githubRepo);
+        if (!dossier.githubStars && Number(primary.githubStars) > 0) dossier.githubStars = Number(primary.githubStars);
+        if (Array.isArray(primary.ai_keywords) && primary.ai_keywords.length > 0) {
+          dossier.tasks.push(...primary.ai_keywords.slice(0, 6));
+        }
+        if (Array.isArray(primary.authors) && dossier.authors.length === 0) {
+          dossier.authors = primary.authors
+            .map((a) => (typeof a === "string" ? a : a?.name || ""))
+            .filter(Boolean)
+            .slice(0, 6);
+        }
+      }
+      for (const extra of candidates.slice(1, 3)) {
+        if (extra?.title && !dossier.relatedPapers.some((r) => r.title === extra.title)) {
+          dossier.relatedPapers.push({
+            title: extra.title,
+            arxivId: extractArxivId(extra.id || ""),
+            url: extra.id ? `https://arxiv.org/abs/${extra.id}` : "",
+          });
+        }
+      }
+    } catch {}
+  }
+
+  if (arxivRaw && arxivRaw.includes("<entry>")) {
+    const entries = parseArxivAtomEntries(arxivRaw);
+    if (entries[0]) {
+      const e0 = entries[0];
+      if (!dossier.arxivId && e0.arxivId) dossier.arxivId = e0.arxivId;
+      if (!dossier.officialTitle && e0.title) dossier.officialTitle = e0.title;
+      if (e0.summary && e0.summary.length > dossier.abstract.length) dossier.abstract = e0.summary;
+      if (dossier.authors.length === 0 && e0.authors.length > 0) dossier.authors = e0.authors;
+    }
+    for (const rel of entries.slice(1, 3)) {
+      if (rel.title && !dossier.relatedPapers.some((r) => r.title === rel.title)) {
+        dossier.relatedPapers.push({
+          title: rel.title,
+          arxivId: rel.arxivId,
+          url: rel.url,
+        });
+      }
+    }
+  }
+
+  // Query PwC repositories endpoint if we matched a PwC paper ID and still lack a GitHub repo
+  if (pwcPaperId && !dossier.githubRepo) {
+    const reposRaw = await fetchTextFn(
+      `https://paperswithcode.com/api/v1/papers/${encodeURIComponent(pwcPaperId)}/repositories/`,
+      1800
+    ).catch(() => "");
+    if (reposRaw && reposRaw.trim().startsWith("{")) {
+      try {
+        const rJson = JSON.parse(reposRaw);
+        const repos = Array.isArray(rJson?.results) ? rJson.results : [];
+        const bestRepo = repos.find((r) => r?.is_official && r?.url) || repos.find((r) => r?.url);
+        if (bestRepo?.url) {
+          dossier.githubRepo = String(bestRepo.url);
+          if (Number(bestRepo.stars) > 0) dossier.githubStars = Number(bestRepo.stars);
+        }
+      } catch {}
+    }
+  }
+
+  // Fetch official GitHub repository README excerpt if available so code mapping is concrete
+  const ghMatch = dossier.githubRepo.match(/^https?:\/\/github\.com\/([^/]+)\/([^/#?]+)/i);
+  if (ghMatch) {
+    const owner = ghMatch[1];
+    const repo = ghMatch[2].replace(/\.git$/i, "");
+    const rawMain = await fetchTextFn(
+      `https://raw.githubusercontent.com/${owner}/${repo}/HEAD/README.md`,
+      1800,
+      14000
+    ).catch(() => "");
+    if (rawMain) {
+      dossier.repoReadmeExcerpt = rawMain.replace(/\r\n/g, "\n").trim().slice(0, 2800);
+    }
+  }
+
+  return dossier;
+}
+
+/**
+ * 构建学术论文结构化精讲提示词（融合 Papers with Code 实时检索档案、关联论文与官方源码，严格遵循中英提问语言自适应）
+ */
 function buildPaperGuidedStudyPrompt({
   title = "",
   query = "",
@@ -27675,38 +28469,63 @@ function buildPaperGuidedStudyPrompt({
   excerpt = "",
   attachmentPaths = [],
   papersWithCodeUrl = "",
+  dossier = null,
   preferZh = false,
 } = {}) {
-  const pwcUrl = papersWithCodeUrl || buildPapersWithCodeUrl({ query, title, sourceUrl });
+  const d = dossier && typeof dossier === "object" ? dossier : null;
+  const pwcUrl = d?.pwcUrl || papersWithCodeUrl || buildPapersWithCodeUrl({ query, title, sourceUrl });
   const effectiveRepo =
-    String(githubRepo || "").trim() ||
+    String(d?.githubRepo || githubRepo || "").trim() ||
     (/^https?:\/\/github\.com\//i.test(String(sourceUrl || "").trim()) ? String(sourceUrl).trim() : "");
-  const effectiveTitle = String(title || query || (attachmentPaths[0] ? path.basename(attachmentPaths[0]) : "Paper")).trim();
-  const hasCjk =
-    preferZh ||
-    /[\u4e00-\u9fff]/.test(`${title} ${query} ${userPrompt} ${summary}`);
+  const effectiveTitle = String(
+    d?.officialTitle || title || query || (attachmentPaths[0] ? path.basename(attachmentPaths[0]) : "Paper")
+  ).trim();
+  const effectiveAbstract = String(d?.abstract || summary || "").trim();
+  const authorsLine = Array.isArray(d?.authors) && d.authors.length > 0 ? d.authors.join(", ") : "";
+  const tasksLine = Array.isArray(d?.tasks) && d.tasks.length > 0 ? d.tasks.join(" · ") : "";
+  const relatedLines =
+    Array.isArray(d?.relatedPapers) && d.relatedPapers.length > 0
+      ? d.relatedPapers
+          .slice(0, 3)
+          .map((r) => `- ${r.title}${r.arxivId ? ` (arXiv:${r.arxivId})` : ""}${r.url ? ` — ${r.url}` : ""}`)
+          .join("\n")
+      : "";
+
+  const userAskedEn = Boolean(userPrompt && !/[\u4e00-\u9fff]/.test(userPrompt) && /[a-zA-Z]{3,}/.test(userPrompt));
+  const useZh = userAskedEn
+    ? false
+    : Boolean(preferZh || /[\u4e00-\u9fff]/.test(`${userPrompt} ${query}`));
+
   const attLines = (Array.isArray(attachmentPaths) ? attachmentPaths : [])
     .filter(Boolean)
     .map((p) => `- @${p} (File)`);
 
-  if (hasCjk) {
+  if (useZh) {
     return [
       ...(attLines.length > 0 ? ["## Attached Files & Folders", ...attLines, ""] : []),
-      `# Papers with Code 闭环论文与代码带读：${effectiveTitle}`,
-      userPrompt ? `用户学习诉求：${userPrompt}` : "",
-      `Papers with Code 工作台联动页：${pwcUrl}`,
-      `Papers with Code 官方开源仓库生态：${PAPERS_WITH_CODE_GITHUB_ORG_URL}`,
-      effectiveRepo ? `关联 GitHub 代码仓库：${effectiveRepo}` : "",
+      `# 论文与代码结构化带读（Papers with Code 实时检索增强）：${effectiveTitle}`,
+      userPrompt ? `学习诉求：${userPrompt}` : "",
+      d?.arxivId ? `arXiv 编号：${d.arxivId} (https://arxiv.org/abs/${d.arxivId})` : "",
+      authorsLine ? `作者：${authorsLine}` : "",
+      `Papers with Code 检索页：${pwcUrl}`,
+      effectiveRepo
+        ? `关联代码仓库：${effectiveRepo}${d?.githubStars ? ` (★ ${d.githubStars})` : ""}`
+        : "关联代码仓库：暂未检索到官方开源仓库（请结合算法伪代码与标准模块推演实现）",
+      tasksLine ? `核心任务 / 关键词：${tasksLine}` : "",
       sourceName ? `来源：${sourceName}` : "",
       sourceUrl && sourceUrl !== effectiveRepo ? `原文链接：${sourceUrl}` : "",
-      summary ? `\n摘要 / 线索：\n${summary}` : "",
-      excerpt ? `\n原文摘录：\n${String(excerpt).slice(0, 8000)}` : "",
+      effectiveAbstract ? `\n## 论文摘要（Papers with Code / arXiv）\n${effectiveAbstract}` : "",
+      relatedLines ? `\n## 相关联论文线索\n${relatedLines}` : "",
+      d?.repoReadmeExcerpt ? `\n## 关联代码仓库 README 摘录\n${d.repoReadmeExcerpt}` : "",
+      excerpt ? `\n## 论文正文摘录\n${String(excerpt).slice(0, 7500)}` : "",
       "",
-      "请作为我的「论文 + 代码闭环导读导师」，按以下 4 步结构带我精读（拒绝空洞套话，直击机制与代码落地）：",
-      "1. **核心问题与第一性原理突破**：这篇论文/开源项目真正解决了什么瓶颈？与前代方案的本质差异是什么？",
-      "2. **关键架构、算法机制与核心公式**：用清晰的模块流向与直观解释拆解核心方法与关键超参/约束；",
-      "3. **Papers with Code 代码复现与实验基准对齐**：结合 `https://paperswithcode.co` 与 GitHub 开源实现，定位核心源码目录/关键算子、SOTA 指标得失与本地工程复现步骤；",
-      "4. **交互式苏格拉底带读下一步**：在结尾给出 3 个最值得继续深挖的源码文件、公式推导或复现实验切入点。",
+      "请直接按以下结构化层次带我深入讲解这篇论文（直击本质，拒绝空泛套话）：",
+      "1. **研究痛点与核心突破**：它解决了什么具体瓶颈？相比既有路线（及上述相关论文）最本质的创新点是什么？",
+      "2. **核心机制、架构与关键公式**：用清晰的信号流/张量流与直观物理/数学直觉拆解方法原理与关键约束；",
+      "3. **代码实现映射与实验表现**：结合关联代码仓库（或核心算子结构）说明关键模块如何落地、主要实验/SOTA 对比结论与局限性；",
+      "4. **互动深挖切入点**：给出 3 个我们可以继续深入讨论的具体问题（公式细节、消融实验或代码复现）。",
+      "",
+      "【语言规则】：本次请使用中文清晰讲解；在后续对话中，若我用中文提问请用中文回答，若我用英文提问请切换为英文回答。",
     ]
       .filter(Boolean)
       .join("\n");
@@ -27714,21 +28533,85 @@ function buildPaperGuidedStudyPrompt({
 
   return [
     ...(attLines.length > 0 ? ["## Attached Files & Folders", ...attLines, ""] : []),
-    `# Papers with Code Guided Paper & Repo Deep Read: ${effectiveTitle}`,
+    `# Structured Paper & Code Guided Lecture (Papers with Code Enriched): ${effectiveTitle}`,
     userPrompt ? `Learner Request: ${userPrompt}` : "",
-    `Papers with Code Workspace URL: ${pwcUrl}`,
-    `Papers with Code GitHub Ecosystem: ${PAPERS_WITH_CODE_GITHUB_ORG_URL}`,
-    effectiveRepo ? `Reference GitHub Repository: ${effectiveRepo}` : "",
+    d?.arxivId ? `arXiv ID: ${d.arxivId} (https://arxiv.org/abs/${d.arxivId})` : "",
+    authorsLine ? `Authors: ${authorsLine}` : "",
+    `Papers with Code Entry: ${pwcUrl}`,
+    effectiveRepo
+      ? `Linked Code Repository: ${effectiveRepo}${d?.githubStars ? ` (★ ${d.githubStars})` : ""}`
+      : "Linked Code Repository: No official repository indexed yet (derive clean reference architecture from the method)",
+    tasksLine ? `Tasks & Keywords: ${tasksLine}` : "",
     sourceName ? `Source: ${sourceName}` : "",
     sourceUrl && sourceUrl !== effectiveRepo ? `Original URL: ${sourceUrl}` : "",
-    summary ? `\nSummary:\n${summary}` : "",
-    excerpt ? `\nPaper Excerpt:\n${String(excerpt).slice(0, 8000)}` : "",
+    effectiveAbstract ? `\n## Abstract (Papers with Code / arXiv)\n${effectiveAbstract}` : "",
+    relatedLines ? `\n## Related Papers\n${relatedLines}` : "",
+    d?.repoReadmeExcerpt ? `\n## Official Repository README Excerpt\n${d.repoReadmeExcerpt}` : "",
+    excerpt ? `\n## Paper Content Excerpt\n${String(excerpt).slice(0, 7500)}` : "",
     "",
-    "Act as my interactive Paper + Code Guided Study Mentor and lead a rigorous, no-fluff deep read in 4 stages:",
-    "1. **Problem Bottleneck & First-Principles Thesis**: What exact limitation does this paper/repo solve, and how does it depart from prior work?",
-    "2. **Core Architecture, Mechanism & Key Equations**: Break down the method, tensor/data flow, and critical mathematical or systems invariants;",
-    "3. **Papers with Code Implementation & Benchmark Alignment**: Cross-reference `https://paperswithcode.co` and GitHub repositories for key source modules, SOTA trade-offs, and reproduction steps;",
-    "4. **Interactive Guided Study Checkpoints**: Conclude with 3 concrete deep-dive options (specific equation, ablation, or code module) to continue our study loop.",
+    "Walk me through this paper in a clear, rigorous, structured lecture (no fluff):",
+    "1. **Core Problem & First-Principles Breakthrough**: What exact bottleneck does it solve, and how does it differ from prior approaches?",
+    "2. **Architecture, Mechanism & Key Equations**: Explain the method step by step with clean intuition and mathematical/system invariants;",
+    "3. **Code Implementation & Empirical Findings**: Map the method onto the linked repository modules (or reference pseudocode), key benchmarks, and trade-offs;",
+    "4. **Interactive Follow-Up Threads**: Propose 3 sharp questions (specific equation, ablation, or code path) we can explore next.",
+    "",
+    "[Language Rule]: Deliver this initial walkthrough in English unless my prompt above is in Chinese; in all follow-up turns, respond in Chinese whenever I ask in Chinese and in English whenever I ask in English.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * 构建非论文类（前沿实验室博客、行业新闻、Substack 深度专栏、技术随笔）的会话内精读总结提示词
+ * Build an in-session guided summary & discussion prompt for non-paper articles, lab posts, and Substack essays
+ */
+function buildArticleGuidedSummaryPrompt({
+  title = "",
+  sourceUrl = "",
+  sourceName = "",
+  summary = "",
+  excerpt = "",
+  userPrompt = "",
+  preferZh = false,
+} = {}) {
+  const effectiveTitle = String(title || "Tech Dispatch").trim();
+  const userAskedEn = Boolean(userPrompt && !/[\u4e00-\u9fff]/.test(userPrompt) && /[a-zA-Z]{3,}/.test(userPrompt));
+  const useZh = userAskedEn ? false : Boolean(preferZh || /[\u4e00-\u9fff]/.test(`${userPrompt} ${title}`));
+
+  if (useZh) {
+    return [
+      `# 文章精读与核心脉络解读：${effectiveTitle}`,
+      sourceName ? `来源：${sourceName}` : "",
+      sourceUrl ? `原文链接：${sourceUrl}` : "",
+      userPrompt ? `关注重点：${userPrompt}` : "",
+      summary ? `\n## 导语摘要\n${summary}` : "",
+      excerpt ? `\n## 原文正文摘录\n${String(excerpt).slice(0, 8000)}` : "",
+      "",
+      "请直接带我精读并总结这篇文章到底在讲什么（条理清晰、直击干货，无需套用学术论文模板）：",
+      "1. **一句话核心主旨**：这篇文章发布了什么或提出了什么核心判断？",
+      "2. **关键论据、技术/产品细节与亮点**：提炼原文中最有价值的 3–5 个具体信息点、机制或数据；",
+      "3. **实际启发与值得留意的边界**：它对工程实践、Agent/模型演进或行业判断意味着什么？",
+      "",
+      "【语言规则】：若我后续用中文追问请用中文回答，若用英文追问请用英文回答。",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  return [
+    `# Article Deep Summary & Walkthrough: ${effectiveTitle}`,
+    sourceName ? `Source: ${sourceName}` : "",
+    sourceUrl ? `URL: ${sourceUrl}` : "",
+    userPrompt ? `Focus: ${userPrompt}` : "",
+    summary ? `\n## Lead Summary\n${summary}` : "",
+    excerpt ? `\n## Full-Text Excerpt\n${String(excerpt).slice(0, 8000)}` : "",
+    "",
+    "Walk me through what this article is actually saying — concise, high-signal, and grounded in the text:",
+    "1. **Core Thesis**: What is the central announcement, argument, or takeaway in plain terms?",
+    "2. **Key Technical, Product, or Empirical Points**: Distill the 3–5 most substantive details or mechanisms;",
+    "3. **Why It Matters & Caveats**: Practical implications for builders and open questions worth noting.",
+    "",
+    "[Language Rule]: Mirror my language in every follow-up turn (respond in Chinese if I ask in Chinese, and in English if I ask in English).",
   ]
     .filter(Boolean)
     .join("\n");
@@ -27738,7 +28621,6 @@ function resolvePaperSignalPath(baseHome = os.homedir()) {
   return path.join(baseHome || os.homedir(), ".multi-harness-hub", "paper-deep-read-signal.json");
 }
 
-// 写入跨宿主（MCP -> VS Code / Orca）的论文导读联动信号，立即唤醒中央工作区打开 `https://paperswithcode.co`
 function writePaperDeepReadSignal(baseHome = os.homedir(), payload = {}) {
   const sigPath = resolvePaperSignalPath(baseHome);
   const dir = path.dirname(sigPath);
@@ -27746,6 +28628,7 @@ function writePaperDeepReadSignal(baseHome = os.homedir(), payload = {}) {
   const record = {
     id: `pwc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     timestamp: Date.now(),
+    isPaper: payload.isPaper !== false,
     papersWithCodeUrl:
       payload.papersWithCodeUrl ||
       buildPapersWithCodeUrl({
@@ -27753,7 +28636,7 @@ function writePaperDeepReadSignal(baseHome = os.homedir(), payload = {}) {
         title: payload.title || "",
         sourceUrl: payload.sourceUrl || "",
       }),
-    title: String(payload.title || payload.query || "Paper Deep Read").trim(),
+    title: String(payload.title || payload.query || "Deep Read").trim(),
     query: String(payload.query || "").trim(),
     sourceUrl: String(payload.sourceUrl || "").trim(),
     attachmentPaths: Array.isArray(payload.attachmentPaths) ? payload.attachmentPaths.filter(Boolean) : [],
@@ -27771,7 +28654,7 @@ function readPaperDeepReadSignal(baseHome = os.homedir()) {
   if (!fs.existsSync(sigPath)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(sigPath, "utf8"));
-    return parsed && typeof parsed === "object" && parsed.papersWithCodeUrl ? parsed : null;
+    return parsed && typeof parsed === "object" && (parsed.prompt || parsed.papersWithCodeUrl) ? parsed : null;
   } catch {
     return null;
   }
@@ -27783,9 +28666,12 @@ module.exports = {
   PWC_OFFICIAL_REPOSITORIES,
   extractArxivId,
   cleanPaperStemFromPath,
+  isAcademicPaperItem,
   detectPaperDeepReadIntent,
   buildPapersWithCodeUrl,
+  queryPapersWithCodeDossier,
   buildPaperGuidedStudyPrompt,
+  buildArticleGuidedSummaryPrompt,
   resolvePaperSignalPath,
   writePaperDeepReadSignal,
   readPaperDeepReadSignal,
@@ -53219,7 +54105,7 @@ module.exports = { CodexSessionFolders };
     }
   },
   "src/providers/harnessProviderRegistry.js": {
-    deps: {"../core/workspacePaths":"src/core/workspacePaths.js","../core/sessionRecords":"src/core/sessionRecords.js","../core/sessionFiles":"src/core/sessionFiles.js","../core/fileChangeCache":"src/core/fileChangeCache.js","../core/rustBridge":"src/core/rustBridge.js","../core/companionTurnsStore":"src/core/companionTurnsStore.js","../core/promptQueueStore":"src/core/promptQueueStore.js","../core/naturalWorkflowOrchestrator":"src/core/naturalWorkflowOrchestrator.js","../core/gitWorkspace":"src/core/gitWorkspace.js","../core/fileTreeSync":"src/core/fileTreeSync.js","../core/projectMemory":"src/core/projectMemory.js","../core/projectFolderStore":"src/core/projectFolderStore.js","../core/sessionGroups":"src/core/sessionGroups.js","../core/sessionFileMoves":"src/core/sessionFileMoves.js","../core/fileStore":"src/core/fileStore.js","./antigravityProvider":"src/providers/antigravityProvider.js","./codexProvider":"src/providers/codexProvider.js","./claudeProvider":"src/providers/claudeProvider.js"},
+    deps: {"../core/workspacePaths":"src/core/workspacePaths.js","../core/sessionRecords":"src/core/sessionRecords.js","../core/sessionFiles":"src/core/sessionFiles.js","../core/fileChangeCache":"src/core/fileChangeCache.js","../core/rustBridge":"src/core/rustBridge.js","../core/companionTurnsStore":"src/core/companionTurnsStore.js","../core/promptQueueStore":"src/core/promptQueueStore.js","../core/naturalWorkflowOrchestrator":"src/core/naturalWorkflowOrchestrator.js","../core/papersWithCodeLoop":"src/core/papersWithCodeLoop.js","../core/gitWorkspace":"src/core/gitWorkspace.js","../core/fileTreeSync":"src/core/fileTreeSync.js","../core/projectMemory":"src/core/projectMemory.js","../core/projectFolderStore":"src/core/projectFolderStore.js","../core/sessionGroups":"src/core/sessionGroups.js","../core/sessionFileMoves":"src/core/sessionFileMoves.js","../core/fileStore":"src/core/fileStore.js","./antigravityProvider":"src/providers/antigravityProvider.js","./codexProvider":"src/providers/codexProvider.js","./claudeProvider":"src/providers/claudeProvider.js"},
     factory: function (exports, require, module, __filename, __dirname) {
 /**
  * 多 Harness 统一注册表与门面（Facade + Composite 模式）
@@ -53252,7 +54138,15 @@ const {
   resolvePromptQueueStorePath,
   clearSessionPromptQueue,
 } = require("../core/promptQueueStore");
-const { materializeNaturalWorkflow } = require("../core/naturalWorkflowOrchestrator");
+const {
+  materializeNaturalWorkflow,
+  materializeNaturalMemoryMerge,
+} = require("../core/naturalWorkflowOrchestrator");
+const {
+  detectPaperDeepReadIntent,
+  queryPapersWithCodeDossier,
+  buildPaperGuidedStudyPrompt,
+} = require("../core/papersWithCodeLoop");
 const { findGitRoot, resolveMainGitRepoRoot, resolveWorktreePlacementsPath } = require("../core/gitWorkspace");
 const {
   applyPathRemaps,
@@ -54277,23 +55171,68 @@ class ProviderRegistry {
     return this._routeSession(p, "launch", vscodeApi, bridge, options);
   }
 
-  // 向指定模型发送提示词（支持复用持久会话 ID 或自动创建新对话；若包含自然语言多智能体分工意图则自动物化 Workflow DAG）
+  // 向指定模型发送提示词（支持复用持久会话 ID 或自动创建新对话；自动在单会话内识别自然语言多智能体分工、跨模型记忆合并与 Papers with Code 论文精读）
   async sendPrompt(harnessId, vscodeApi, bridge, options = {}) {
     const p = this.get(harnessId);
     if (!p) return { ok: false, error: `Unknown harness: ${harnessId}` };
-    if (!options.skipNaturalWorkflow && options.projectPath && options.prompt) {
+    let effectiveOptions = options;
+    const rawPrompt = String(options.prompt || "");
+    if (!options.skipNaturalWorkflow && rawPrompt) {
+      if (options.projectPath) {
+        try {
+          materializeNaturalWorkflow({
+            prompt: rawPrompt,
+            currentHarness: harnessId,
+            currentSessionId: String(options.sessionId || ""),
+            projectPath: String(options.projectPath || ""),
+            projectName: String(options.projectName || ""),
+            baseHome: this._baseHome,
+          });
+        } catch {}
+      }
       try {
-        materializeNaturalWorkflow({
-          prompt: String(options.prompt || ""),
+        const snap = this.loadAll({ maxSessionsPerHarness: 36 });
+        const memMerge = materializeNaturalMemoryMerge({
+          prompt: rawPrompt,
           currentHarness: harnessId,
           currentSessionId: String(options.sessionId || ""),
           projectPath: String(options.projectPath || ""),
           projectName: String(options.projectName || ""),
+          sessions: snap?.sessions || [],
           baseHome: this._baseHome,
         });
+        if (memMerge?.matched && memMerge.injectedContextBlock) {
+          effectiveOptions = {
+            ...effectiveOptions,
+            prompt: `${memMerge.injectedContextBlock}\n\n${effectiveOptions.prompt}`,
+          };
+        }
       } catch {}
+      if (!/Papers with Code/i.test(rawPrompt)) {
+        try {
+          const paperIntent = detectPaperDeepReadIntent({ text: rawPrompt });
+          if (paperIntent.strongIntent && paperIntent.query) {
+            const dossier = await queryPapersWithCodeDossier({
+              query: paperIntent.query,
+              title: paperIntent.query,
+            }).catch(() => null);
+            if (dossier && (dossier.abstract || dossier.arxivId || dossier.githubRepo)) {
+              effectiveOptions = {
+                ...effectiveOptions,
+                prompt: buildPaperGuidedStudyPrompt({
+                  title: dossier.officialTitle || paperIntent.query,
+                  query: paperIntent.query,
+                  userPrompt: rawPrompt,
+                  dossier,
+                  preferZh: /[\u4e00-\u9fff]/.test(rawPrompt),
+                }),
+              };
+            }
+          }
+        } catch {}
+      }
     }
-    return this._routeSession(p, "sendPrompt", vscodeApi, bridge, options);
+    return this._routeSession(p, "sendPrompt", vscodeApi, bridge, effectiveOptions);
   }
 
   // 先检查既有会话的原生目录，再决定通过侧聊或终端恢复。失败不能回退到其他目录发送。
