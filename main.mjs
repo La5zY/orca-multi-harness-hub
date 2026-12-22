@@ -25,11 +25,18 @@ const __MODULES = {
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 const { execFile, spawn } = require("node:child_process");
 const { querySqliteRows } = require("../../src/core/sqlite");
 const rustBridge = require("../../src/core/rustBridge");
-const { HOME, normalizePath, isStrictSubpath } = require("../../src/core/workspacePaths");
+const {
+  HOME,
+  normalizePath,
+  isStrictSubpath,
+  isTooBroadDir,
+  isStandaloneScratchDir,
+} = require("../../src/core/workspacePaths");
 const { atomicWriteTextSync } = require("../../src/core/fileStore");
 const { getProjectTaskBoard } = require("../../src/core/taskBoard");
 const { resolveProjectMemoryPaths } = require("../../src/core/projectMemory");
@@ -1535,6 +1542,29 @@ async function startEmbeddedOrcaPrism({
         rustBridge.collectSubagentPrefixesAsync(baseHome),
         rustBridge.ecosystemFsPulseAsync(baseHome),
       ]);
+      const baseStandaloneRaw = (sb.standaloneSessions || []).filter(
+        (s) => s && !projectSessionKeys.has(`${s.harness}:${s.id}`) && !s.belongsToRealProject
+      );
+      const authoritativeStandaloneKeys = new Set(
+        baseStandaloneRaw.map((s) => `${s.harness}:${s.id}`)
+      );
+      const authoritativeStandaloneId8 = new Set(
+        baseStandaloneRaw.map((s) => `${s.harness}:${String(s.id).slice(0, 8).toLowerCase()}`)
+      );
+      const orcaMetaForStandaloneById8 = new Map();
+      const extraOrcaStandaloneSessions = [];
+      const isTopologicalSuperContainer = (candDir, knownProjPaths) => {
+        if (!candDir) return true;
+        if (isTooBroadDir(candDir, baseHome) || isStandaloneScratchDir(candDir, baseHome)) return true;
+        try {
+          if (fs.existsSync(path.join(candDir, ".git"))) return false;
+        } catch {}
+        for (const kp of knownProjPaths) {
+          if (kp && isStrictSubpath(candDir, kp)) return true;
+        }
+        return false;
+      };
+
       if (orcaDomainSessions.length > 0) {
         const seenId8 = new Set(
           [...projectSessionKeys].map((k) => {
@@ -1547,18 +1577,59 @@ async function startEmbeddedOrcaPrism({
             .filter((p) => p.path)
             .map((p) => [normalizePath(p.path).toLowerCase(), p])
         );
+        const canonicalProjPaths = realProjects.map((p) => p.path).filter(Boolean);
         for (const ds of orcaDomainSessions) {
           if (!ds?.id || !ds?.harness) continue;
+          if (/^Review the chat transcript at /i.test(String(ds.title || "").trim())) continue;
           const exactKey = `${ds.harness}:${ds.id}`;
           const id8Key = `${ds.harness}:${String(ds.id).slice(0, 8).toLowerCase()}`;
           if (projectSessionKeys.has(exactKey) || seenId8.has(id8Key)) continue;
 
+          // 权威独立会话保护（修复截图 1）：已在三厂原生存储中判定为独立对话的会话（如无 project_id 的 Codex 对话），
+          // 即使在 Orca 当前打开某项目工作区时被点击查看过，也绝不被劫持塞入该项目！
+          if (authoritativeStandaloneKeys.has(exactKey) || authoritativeStandaloneId8.has(id8Key)) {
+            orcaMetaForStandaloneById8.set(id8Key, {
+              orcaSessionId: ds.orcaSessionId || "",
+              orcaTabId: ds.orcaTabId || "",
+            });
+            continue;
+          }
+
           // 优先通过精确 `orcaWorkspaceId`（如 `repoId::/path::workspace:uuid` -> `基本问题`）映射真实子工作区目录与 repoId
           const exactWsHit = ds.orcaWorkspaceId ? orcaWsById.get(String(ds.orcaWorkspaceId)) || null : null;
-          const effectiveDsPath = exactWsHit?.path || ds.projectPath || "";
-          const normDsPath = effectiveDsPath ? normalizePath(effectiveDsPath).toLowerCase() : "";
-          if (!normDsPath || !fs.existsSync(effectiveDsPath)) continue;
+          const rawCandidatePath = ds.projectPath || exactWsHit?.path || "";
+          const normDsPath = rawCandidatePath ? normalizePath(rawCandidatePath).toLowerCase() : "";
+          const isExistingRegisteredProj = Boolean(normDsPath && projByNormPath.has(normDsPath));
+          const isContainerOrInvalid =
+            !normDsPath ||
+            !fs.existsSync(rawCandidatePath) ||
+            (!isExistingRegisteredProj &&
+              isTopologicalSuperContainer(rawCandidatePath, canonicalProjPaths));
 
+          // 宽泛容器目录保护（修复截图 2 `Documents/Orca`）：落在非项目的父级容器目录或无项目目录的纯 Orca 会话直接归入 Standalone
+          if (isContainerOrInvalid) {
+            seenId8.add(id8Key);
+            const stSlim = mapSlimSession({
+              id: ds.id,
+              orcaSessionId: ds.orcaSessionId || "",
+              orcaTabId: ds.orcaTabId || "",
+              harness: ds.harness,
+              title: ds.title,
+              projectPath: "",
+              projectName: "",
+              summary: ds.summary || "",
+              updatedAt: Number(ds.updatedAt) || 0,
+              activityState: ds.activityState || "idle",
+              meta: ds.turnCount > 0 ? `${ds.turnCount} turns` : "",
+              belongsToRealProject: false,
+            });
+            if (ds.orcaSessionId) stSlim.orcaSessionId = ds.orcaSessionId;
+            if (ds.orcaTabId) stSlim.orcaTabId = ds.orcaTabId;
+            extraOrcaStandaloneSessions.push(stSlim);
+            continue;
+          }
+
+          const effectiveDsPath = rawCandidatePath;
           let targetProj = projByNormPath.get(normDsPath) || null;
           if (!targetProj) {
             const wsHit =
@@ -1653,11 +1724,22 @@ async function startEmbeddedOrcaPrism({
         if (bestParent) child.parentProjectId = bestParent.id;
       }
 
-      // 独立会话严格排除已归属任意项目的会话，杜绝与上方项目树重复
-      const standaloneSessions = (sb.standaloneSessions || [])
-        .filter((s) => s && !projectSessionKeys.has(`${s.harness}:${s.id}`) && !s.belongsToRealProject)
-        .slice(0, 24)
-        .map((s) => mapSlimSession(s));
+      // 独立会话严格排除已归属任意项目的会话，同时合并被宽泛容器目录隔离出的纯独立 Orca 会话（如原 `Documents/Orca` 下的纯问答）
+      const standaloneSessions = [
+        ...baseStandaloneRaw
+          .filter((s) => !projectSessionKeys.has(`${s.harness}:${s.id}`))
+          .map((s) => {
+            const slim = mapSlimSession(s);
+            const id8Key = `${s.harness}:${String(s.id).slice(0, 8).toLowerCase()}`;
+            const orcaExtra = orcaMetaForStandaloneById8.get(id8Key);
+            if (orcaExtra?.orcaSessionId && !slim.orcaSessionId) slim.orcaSessionId = orcaExtra.orcaSessionId;
+            if (orcaExtra?.orcaTabId && !slim.orcaTabId) slim.orcaTabId = orcaExtra.orcaTabId;
+            return slim;
+          }),
+        ...extraOrcaStandaloneSessions,
+      ]
+        .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || ((Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)))
+        .slice(0, 32);
 
       const subagentPrefixes = Array.isArray(asyncSubPrefixes)
         ? asyncSubPrefixes
@@ -1683,6 +1765,11 @@ async function startEmbeddedOrcaPrism({
                 projectPath: p.path || s.projectPath || "",
               }))
             ),
+            standaloneSessions: standaloneSessions.map((s) => ({
+              id: s.id,
+              harness: s.harness,
+              title: s.title,
+            })),
           })
           .then((recRes) => {
             if (
@@ -1743,6 +1830,130 @@ async function startEmbeddedOrcaPrism({
           },
         })
       );
+      return;
+    }
+
+    // [ZH] 原生 Rust 本地智能全局混合检索端点（统一检索记忆/技能、代码符号与行号、跨厂深层会话内容，支持 <1.5ms 实时预览与直达编辑）
+    // [EN] Native Rust Local Intelligence Hybrid Omni-Search endpoint (Memory/Skills + Code Symbols/Lines + Deep Conversation Turns)
+    if (pathname === "/omni-search" && req.method === "POST") {
+      if (req.headers["x-mhh-token"] !== sessionToken) {
+        res.writeHead(403).end("Forbidden");
+        return;
+      }
+      applySafeCorsOrigin(req, res);
+      const rawBody = await readUtf8BodyWithLimit(req, res, 512 * 1024);
+      if (rawBody === null) return;
+      try {
+        const body = JSON.parse(rawBody || "{}");
+        const query = String(body.query || "").trim();
+        const domain = String(body.domain || "all").toLowerCase();
+        const limit = Math.max(8, Math.min(80, Number(body.limit) || 40));
+
+        let projectsPayload = Array.isArray(body.projects) ? body.projects : null;
+        let sessionsPayload = Array.isArray(body.sessions) ? body.sessions : null;
+        if (!projectsPayload || !sessionsPayload) {
+          const { hubData } = controller.buildFullSnapshot();
+          const sb = controller.buildSidebarStateMessage({ hubData, initialLoad: false });
+          projectsPayload = (sb.projects || [])
+            .filter((p) => p && p.path)
+            .map((p) => ({ id: p.id, name: p.name, path: p.path }));
+          sessionsPayload = (hubData.sessions || []).slice(0, 120).map((s) => ({
+            id: s.id,
+            harness: s.harness,
+            title: s.title || s.id,
+            projectName: s.projectName || "",
+            projectPath: s.projectPath || "",
+            filePath: s.filePath || "",
+            summary: s.summary || s.latestFocus || "",
+            updatedAt: Number(s.updatedAt) || 0,
+            files: (s.files || []).slice(0, 20).map((f) => ({ name: f.name, path: f.path })),
+          }));
+        }
+
+        const result = await rustBridge.omniSearchAsync({
+          query,
+          domain,
+          limit,
+          baseHome,
+          projects: projectsPayload,
+          sessions: sessionsPayload,
+        });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ ok: true, ...(result || { hits: [] }) }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err), hits: [] }));
+      }
+      return;
+    }
+
+    // [ZH] 原生 Rust 干细胞多语言架构诊断与渐进式重构蓝图端点（Strangler-Fig + Differential Shadow Verification）
+    // [EN] Native Rust Stem-Cell Polyglot Architecture Vitality & Incremental Refactoring Blueprint endpoint
+    if (pathname === "/evolution-audit" && req.method === "POST") {
+      if (req.headers["x-mhh-token"] !== sessionToken) {
+        res.writeHead(403).end("Forbidden");
+        return;
+      }
+      applySafeCorsOrigin(req, res);
+      const rawBody = await readUtf8BodyWithLimit(req, res, 64 * 1024);
+      if (rawBody === null) return;
+      try {
+        const body = JSON.parse(rawBody || "{}");
+        const targetPath = String(body.projectPath || controller.buildFullSnapshot()?.board?.effectiveProjectPath || "").trim();
+        const audit = await rustBridge.analyzeProjectEvolutionAsync({
+          projectPath: targetPath,
+          baseHome,
+        });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ ok: true, ...(audit || {}) }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+      return;
+    }
+
+    // [ZH] 全局搜索直达分屏即时编辑落盘端点（支持在分屏代码/记忆编辑器内按 Cmd+S 直接原子保存）
+    // [EN] Atomic local text file save endpoint for Omni-Search jump-to-edit split editor (Cmd+S)
+    if (pathname === "/save-local-file" && req.method === "POST") {
+      if (req.headers["x-mhh-token"] !== sessionToken) {
+        res.writeHead(403).end("Forbidden");
+        return;
+      }
+      applySafeCorsOrigin(req, res);
+      const rawBody = await readUtf8BodyWithLimit(req, res, 4 * 1024 * 1024);
+      if (rawBody === null) return;
+      try {
+        const payload = JSON.parse(rawBody || "{}");
+        const targetPath = String(payload.path || "").trim();
+        const content = typeof payload.content === "string" ? payload.content : null;
+        if (!targetPath || !path.isAbsolute(targetPath) || content === null) {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Invalid path or content" }));
+          return;
+        }
+        // 安全边界：严禁修改 /Applications/Orca.app 或系统目录，仅允许用户家目录或临时目录下的常规文件
+        const normTarget = normalizePath(targetPath);
+        const normHome = normalizePath(baseHome);
+        const normTmp = normalizePath(os.tmpdir());
+        if (
+          normTarget.startsWith("/Applications/") ||
+          (!normTarget.startsWith(normHome) && !normTarget.startsWith(normTmp))
+        ) {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Write outside user workspace denied" }));
+          return;
+        }
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        const tmpPath = `${targetPath}.mhh-save-${process.pid}-${Date.now()}`;
+        fs.writeFileSync(tmpPath, content, "utf8");
+        fs.renameSync(tmpPath, targetPath);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, savedBytes: Buffer.byteLength(content, "utf8"), path: targetPath }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
       return;
     }
 
@@ -4691,7 +4902,10 @@ function createOrcaHubController(orca, options = {}) {
       const remainingStandalone = [];
       const adoptedById = new Map();
       for (const s of (rawData.standaloneSessions || []).filter((x) => !isHiddenEphemeralInspectorSession(x))) {
-        const sPathKey = s.projectPath ? normProjKey(s.projectPath) : "";
+        // 严格尊重 ProviderRegistry 的权威独立会话判定：
+        // 仅当会话显式携带 `_isCliWorkspaceScoped === true`（在具体项目目录内启动的 CLI 会话）时才允许吸附；
+        // 普通无 project_id 的 Codex/Claude/AGY 独立对话（如 `润色PPT与文档表述`、`设计赛博陪玩平台`）绝不按默认 cwd 强行塞进项目！
+        const sPathKey = s._isCliWorkspaceScoped && s.projectPath ? normProjKey(s.projectPath) : "";
         const ownerProj =
           sPathKey &&
           !/\/(?:\.multi-harness-hub|\.codex|\.claude|\.gemini)(?:\/|$)/i.test(s.projectPath.replace(/\\/g, "/"))
@@ -9869,7 +10083,7 @@ module.exports = {
   "package.json": {
     deps: {},
     factory: function (exports, require, module, __filename, __dirname) {
-module.exports = {"name":"multi-harness-hub","displayName":"Multi-Harness Hub (Antigravity · Codex · Claude)","description":"Organize Codex, Claude Code and Antigravity chats by project in VS Code. Browse shared files, review changes and carry decisions between assistants.","version":"2.7.1","publisher":"open-harness","license":"MIT","repository":{"type":"git","url":"https://github.com/La5zY/multi-harness-hub.git"},"homepage":"https://github.com/La5zY/multi-harness-hub#readme","bugs":{"url":"https://github.com/La5zY/multi-harness-hub/issues"},"icon":"media/hub-icon.png","galleryBanner":{"color":"#15181e","theme":"dark"},"qna":"marketplace","capabilities":{"untrustedWorkspaces":{"supported":"limited","description":"Local AI CLI execution, MCP server sync, and Git worktree creation require a trusted local workspace."},"virtualWorkspaces":{"supported":false,"description":"Multi-Harness Hub reads local Antigravity, Codex, and Claude Code SQLite/JSONL stores on disk."}},"keywords":["ai","agent","antigravity","codex","claude-code","mcp","harness","workbench","multi-agent","liquid-glass"],"engines":{"vscode":"^1.96.0"},"categories":["AI","Chat","SCM Providers","Themes"],"activationEvents":["onStartupFinished","onView:antigravity.panel","onCustomEditor:antigravity.artifactEditor","onCommand:antigravity.panel.focus","onCommand:antigravity.openConversation","onCommand:antigravity.startNewConversation","onView:harnessHub.sessionsView","onView:harnessHub.sideDropzone.antigravity","onView:harnessHub.sideDropzone.codex","onView:harnessHub.sideDropzone.claude"],"main":"./src/extension.js","scripts":{"build":"node scripts/package-vsix.js","build:rust":"node scripts/build-rust.js","build:orca":"node scripts/build-orca-plugin.js","check:orca":"node scripts/build-orca-plugin.js --check","export:orca-repo":"node scripts/export-orca-standalone-repo.js","deploy:orca":"node orca/prism/installOrcaPrism.js","orca:prism":"node orca/prism/installOrcaPrism.js","test":"node test/hub.test.js","deploy":"node scripts/deploy.js --yes --with-glass --sync-mcp","deploy:cli":"node scripts/deploy.js --cli","deploy:glass":"node scripts/deploy.js --yes --with-glass","doctor":"node scripts/deploy.js --doctor","install:local":"bash install.sh --yes","vscode:prepublish":"npm test","vscode:uninstall":"node ./src/uninstall.js","package:marketplace":"node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && npx --yes @vscode/vsce package --out dist/","publish:marketplace":"npx --yes @vscode/vsce publish"},"contributes":{"themes":[{"id":"Liquid Glass Dark","label":"Liquid Glass Dark","uiTheme":"vs-dark","path":"./themes/liquid-glass-dark.json"},{"id":"Liquid Glass Light","label":"Liquid Glass Light","uiTheme":"vs","path":"./themes/liquid-glass-light.json"}],"icons":{"hub-standalone-refresh":{"description":"Refresh sessions in the Hub standalone workspace","default":"refresh"}},"views":{"explorer":[{"type":"webview","id":"harnessHub.sessionsView","name":"Agent Sessions","visibility":"visible"}],"antigravity-sidebar":[{"type":"webview","id":"harnessHub.sideDropzone.antigravity","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasAntigravityExt","visibility":"visible"}],"codexSecondaryViewContainer":[{"type":"webview","id":"harnessHub.sideDropzone.codex","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasCodexExt","visibility":"visible"}],"claude-sidebar-secondary":[{"type":"webview","id":"harnessHub.sideDropzone.claude","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasClaudeExt","visibility":"visible"}]},"customEditors":[{"viewType":"harnessHub.htmlBrowserPreview","displayName":"HTML Browser Mode (Multi-Harness Hub)","selector":[{"filenamePattern":"*.html"},{"filenamePattern":"*.htm"}],"priority":"default"}],"commands":[{"command":"harnessHub.omniSearch","title":"Harness Hub: Omni-Search (Chats, Files & Projects)","icon":"$(search)"},{"command":"harnessHub.openWelcome","title":"Harness Hub: Open Nexus Flight Deck & AI Briefing","icon":"$(pulse)"},{"command":"harnessHub.orchestrateAgents","title":"Harness Hub: Focus Nexus Multi-Agent Flight Deck","icon":"$(sparkle)"},{"command":"harnessHub.quickSwitch","title":"Harness Hub: Switch Flagship Model / Harness"},{"command":"harnessHub.setupWorkbench","title":"Harness Hub: Setup & Environment Check"},{"command":"harnessHub.switchAntigravity","title":"Harness Hub: Switch to Antigravity"},{"command":"harnessHub.switchCodex","title":"Harness Hub: Switch to Codex"},{"command":"harnessHub.switchClaude","title":"Harness Hub: Switch to Claude Code"},{"command":"harnessHub.mergeSessionHistories","title":"Harness Hub: Merge Histories…"},{"command":"harnessHub.viewMergedHistory","title":"Harness Hub: View Merged History"},{"command":"harnessHub.viewMergedMemory","title":"Harness Hub: View Merged Memory"},{"command":"harnessHub.dissolveHistoryGroup","title":"Harness Hub: Dissolve History Group"},{"command":"harnessHub.refreshSessions","title":"Harness Hub: Refresh Projects & Conversations","icon":"$(hub-standalone-refresh)"},{"command":"harnessHub.reviewGitDiff","title":"Harness Hub: Review Current Git Diff with Active AI"},{"command":"harnessHub.sendSelectionToAi","title":"Harness Hub: Annotate Selection & Send to Active AI"},{"command":"harnessHub.collaborateOnResource","title":"Harness Hub: Continue / Handoff / Branch / Analyze with Any Agent…"},{"command":"harnessHub.openProjectMemory","title":"Harness Hub: Open Project Shared Memory (AGENTS · CLAUDE · Sessions)"},{"command":"harnessHub.useAsProject","title":"Harness Hub: Show or Add as Project…","enablement":"isWorkspaceTrusted"},{"command":"harnessHub.newIsolatedWorktree","title":"Harness Hub: New Isolated Agent Worktree"},{"command":"harnessHub.syncMcpAndRules","title":"Harness Hub: Sync MCP Servers & Global Rules"},{"command":"harnessHub.cleanOrphanedRecords","title":"Harness Hub: Clean Orphaned Projects & Sessions"},{"command":"harnessHub.askSideQuestion","title":"Harness Hub: Ask Ephemeral Side Question (/side)"},{"command":"harnessHub.previewAttachments","title":"Harness Hub: Preview Attachments…","icon":"$(open-preview)"},{"command":"harnessHub.attachFilesToSideChat","title":"Harness Hub: Attach Files or Folders to Active Side Chat…","icon":"$(attach)"},{"command":"harnessHub.enableLiquidGlass","title":"Harness Hub: Enable Liquid Glass Frosted Translucency & Auto Sunrise/Sunset Themes","icon":"$(color-mode)"},{"command":"harnessHub.reloadWorkbench","title":"Harness Hub: Reload Window to Apply Updates","icon":"$(debug-restart)"}],"menus":{"view/title":[{"command":"harnessHub.refreshSessions","when":"view == harnessHub.sessionsView && harnessHub.isStandaloneWorkspace","group":"navigation"}],"explorer/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"7_modification@97"},{"command":"harnessHub.previewAttachments","when":"resourceScheme == file","group":"7_modification@97"},{"command":"harnessHub.attachFilesToSideChat","when":"resourceScheme == file","group":"7_modification@98"},{"command":"harnessHub.collaborateOnResource","group":"7_modification@99"}],"editor/context":[{"command":"harnessHub.sendSelectionToAi","when":"editorHasSelection","group":"9_cutcopypaste@98"},{"command":"harnessHub.collaborateOnResource","group":"9_cutcopypaste@99"}],"editor/title/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"1_open@98"},{"command":"harnessHub.collaborateOnResource","group":"1_open@99"}]},"keybindings":[{"command":"harnessHub.omniSearch","key":"ctrl+alt+p","mac":"cmd+alt+p"},{"command":"harnessHub.quickSwitch","key":"ctrl+shift+h","mac":"cmd+shift+h"},{"command":"harnessHub.openWelcome","key":"ctrl+alt+h","mac":"cmd+alt+h"},{"command":"harnessHub.sendSelectionToAi","key":"ctrl+alt+k","mac":"cmd+alt+k","when":"editorTextFocus"},{"command":"harnessHub.attachFilesToSideChat","key":"ctrl+alt+a","mac":"cmd+alt+a"},{"command":"harnessHub.sessionsView.focus","key":"ctrl+shift+e","mac":"cmd+shift+e","when":"config.harnessHub.takeOverPrimarySidebar"}],"configuration":{"title":"Multi-Harness Hub","properties":{"harnessHub.showWelcomeOnStartup":{"type":"boolean","default":true,"description":"Automatically show the Nexus Multi-Agent Flight Deck & Global AI Briefing in the center pane when VS Code has zero open code editors."},"harnessHub.customFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Optional extra RSS/Atom feed URLs appended to the Global AI Briefing."},"harnessHub.launchMode":{"type":"string","default":"auto","enum":["auto","extension","terminal","desktop"],"enumDescriptions":["Auto: prefer VS Code Side Chat extension, fall back to integrated CLI terminal or Desktop app.","Extension: open inside VS Code Side Chat extension (fall back to CLI if missing).","Terminal CLI: always launch/resume via agy / codex / claude inside VS Code integrated terminal.","Desktop App: open the vendor's standalone Desktop application."],"description":"Default launch target when switching harnesses or opening a conversation."},"harnessHub.enabledHarnesses":{"type":"array","default":["antigravity","codex","claude"],"items":{"type":"string","enum":["antigravity","codex","claude"]},"description":"Enabled AI harnesses shown in Agent Sessions."},"harnessHub.hideAutomatedReviews":{"type":"boolean","default":true,"description":"Hide automated background Codex review threads (e.g. codex-auto-review / Guardian review) from the conversation list."},"harnessHub.maxSessionsPerHarness":{"type":"number","default":50,"minimum":5,"maximum":200,"description":"Maximum number of recent conversations loaded per harness."},"harnessHub.worktreeSharedPaths":{"type":"array","default":["node_modules",".venv","venv"],"items":{"type":"string"},"scope":"machine","description":"Only these local paths are linked to the original repository. Changes affect both folders. Use [] for no links. Add @orca to trust the repository's Orca shared list. Environment files require explicit opt-in."},"harnessHub.autoPromptReload":{"type":"boolean","default":true,"description":"Automatically pop up a 'Reload Window' confirmation dialog whenever Multi-Harness Hub is updated, deployed via CLI, or MCP / global harness configs are modified."},"harnessHub.autoReaderMode":{"type":"boolean","default":true,"description":"Globally open Markdown (.md) in rendered Reading Mode, HTML (.html/.htm) in Browser Mode, PDF (.pdf) in PDF Preview, and code files in the standard Code Editor across all workspaces and sessions."},"harnessHub.takeOverPrimarySidebar":{"type":"boolean","default":true,"description":"Automatically focus Agent Sessions inside VS Code's primary Explorer sidebar on startup and bind Cmd+Shift+E / Ctrl+Shift+E directly to Agent Sessions."},"harnessHub.autoMountStandaloneWorkspace":{"type":"boolean","default":true,"description":"Automatically mount a neutral standalone scratch workspace (~/.multi-harness-hub/Conversations) when VS Code starts with no folder open so Codex, Antigravity, and Claude Code can send standalone messages and attach files without requiring a project folder."},"harnessHub.autoFollowSystemTheme":{"type":"boolean","default":true,"description":"Automatically follow OS sunrise/sunset appearance (Liquid Glass Light by day, Liquid Glass Dark by night) without IDE restarts."},"harnessHub.finderFileDrops":{"type":"string","scope":"application","enum":["codex","all","off"],"default":"all","enumDescriptions":["Codex Side Chat only","Codex, Claude Code and Antigravity Side Chat","Disable automatic Finder detection"],"description":"With Liquid Glass on macOS, prepare the chat drop area for files dragged directly from Finder. A local helper checks the drag type while a supported panel is visible. Files are read only after you drop them on Hub."}}}}};
+module.exports = {"name":"multi-harness-hub","displayName":"Multi-Harness Hub (Antigravity · Codex · Claude)","description":"Organize Codex, Claude Code and Antigravity chats by project in VS Code. Browse shared files, review changes and carry decisions between assistants.","version":"2.8.0","publisher":"open-harness","license":"MIT","repository":{"type":"git","url":"https://github.com/La5zY/multi-harness-hub.git"},"homepage":"https://github.com/La5zY/multi-harness-hub#readme","bugs":{"url":"https://github.com/La5zY/multi-harness-hub/issues"},"icon":"media/hub-icon.png","galleryBanner":{"color":"#15181e","theme":"dark"},"qna":"marketplace","capabilities":{"untrustedWorkspaces":{"supported":"limited","description":"Local AI CLI execution, MCP server sync, and Git worktree creation require a trusted local workspace."},"virtualWorkspaces":{"supported":false,"description":"Multi-Harness Hub reads local Antigravity, Codex, and Claude Code SQLite/JSONL stores on disk."}},"keywords":["ai","agent","antigravity","codex","claude-code","mcp","harness","workbench","multi-agent","liquid-glass"],"engines":{"vscode":"^1.96.0"},"categories":["AI","Chat","SCM Providers","Themes"],"activationEvents":["onStartupFinished","onView:antigravity.panel","onCustomEditor:antigravity.artifactEditor","onCommand:antigravity.panel.focus","onCommand:antigravity.openConversation","onCommand:antigravity.startNewConversation","onView:harnessHub.sessionsView","onView:harnessHub.sideDropzone.antigravity","onView:harnessHub.sideDropzone.codex","onView:harnessHub.sideDropzone.claude"],"main":"./src/extension.js","scripts":{"build":"node scripts/package-vsix.js","build:rust":"node scripts/build-rust.js","build:orca":"node scripts/build-orca-plugin.js","check:orca":"node scripts/build-orca-plugin.js --check","export:orca-repo":"node scripts/export-orca-standalone-repo.js","deploy:orca":"node orca/prism/installOrcaPrism.js","orca:prism":"node orca/prism/installOrcaPrism.js","test":"node test/hub.test.js","deploy":"node scripts/deploy.js --yes --with-glass --sync-mcp","deploy:cli":"node scripts/deploy.js --cli","deploy:glass":"node scripts/deploy.js --yes --with-glass","doctor":"node scripts/deploy.js --doctor","install:local":"bash install.sh --yes","vscode:prepublish":"npm test","vscode:uninstall":"node ./src/uninstall.js","package:marketplace":"node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && npx --yes @vscode/vsce package --out dist/","publish:marketplace":"npx --yes @vscode/vsce publish"},"contributes":{"themes":[{"id":"Liquid Glass Dark","label":"Liquid Glass Dark","uiTheme":"vs-dark","path":"./themes/liquid-glass-dark.json"},{"id":"Liquid Glass Light","label":"Liquid Glass Light","uiTheme":"vs","path":"./themes/liquid-glass-light.json"}],"icons":{"hub-standalone-refresh":{"description":"Refresh sessions in the Hub standalone workspace","default":"refresh"}},"views":{"explorer":[{"type":"webview","id":"harnessHub.sessionsView","name":"Agent Sessions","visibility":"visible"}],"antigravity-sidebar":[{"type":"webview","id":"harnessHub.sideDropzone.antigravity","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasAntigravityExt","visibility":"visible"}],"codexSecondaryViewContainer":[{"type":"webview","id":"harnessHub.sideDropzone.codex","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasCodexExt","visibility":"visible"}],"claude-sidebar-secondary":[{"type":"webview","id":"harnessHub.sideDropzone.claude","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasClaudeExt","visibility":"visible"}]},"customEditors":[{"viewType":"harnessHub.htmlBrowserPreview","displayName":"HTML Browser Mode (Multi-Harness Hub)","selector":[{"filenamePattern":"*.html"},{"filenamePattern":"*.htm"}],"priority":"default"}],"commands":[{"command":"harnessHub.omniSearch","title":"Harness Hub: Omni-Search (Chats, Files & Projects)","icon":"$(search)"},{"command":"harnessHub.openWelcome","title":"Harness Hub: Open Nexus Flight Deck & AI Briefing","icon":"$(pulse)"},{"command":"harnessHub.orchestrateAgents","title":"Harness Hub: Focus Nexus Multi-Agent Flight Deck","icon":"$(sparkle)"},{"command":"harnessHub.quickSwitch","title":"Harness Hub: Switch Flagship Model / Harness"},{"command":"harnessHub.setupWorkbench","title":"Harness Hub: Setup & Environment Check"},{"command":"harnessHub.switchAntigravity","title":"Harness Hub: Switch to Antigravity"},{"command":"harnessHub.switchCodex","title":"Harness Hub: Switch to Codex"},{"command":"harnessHub.switchClaude","title":"Harness Hub: Switch to Claude Code"},{"command":"harnessHub.mergeSessionHistories","title":"Harness Hub: Merge Histories…"},{"command":"harnessHub.viewMergedHistory","title":"Harness Hub: View Merged History"},{"command":"harnessHub.viewMergedMemory","title":"Harness Hub: View Merged Memory"},{"command":"harnessHub.dissolveHistoryGroup","title":"Harness Hub: Dissolve History Group"},{"command":"harnessHub.refreshSessions","title":"Harness Hub: Refresh Projects & Conversations","icon":"$(hub-standalone-refresh)"},{"command":"harnessHub.reviewGitDiff","title":"Harness Hub: Review Current Git Diff with Active AI"},{"command":"harnessHub.sendSelectionToAi","title":"Harness Hub: Annotate Selection & Send to Active AI"},{"command":"harnessHub.collaborateOnResource","title":"Harness Hub: Continue / Handoff / Branch / Analyze with Any Agent…"},{"command":"harnessHub.openProjectMemory","title":"Harness Hub: Open Project Shared Memory (AGENTS · CLAUDE · Sessions)"},{"command":"harnessHub.useAsProject","title":"Harness Hub: Show or Add as Project…","enablement":"isWorkspaceTrusted"},{"command":"harnessHub.newIsolatedWorktree","title":"Harness Hub: New Isolated Agent Worktree"},{"command":"harnessHub.syncMcpAndRules","title":"Harness Hub: Sync MCP Servers & Global Rules"},{"command":"harnessHub.cleanOrphanedRecords","title":"Harness Hub: Clean Orphaned Projects & Sessions"},{"command":"harnessHub.askSideQuestion","title":"Harness Hub: Ask Ephemeral Side Question (/side)"},{"command":"harnessHub.previewAttachments","title":"Harness Hub: Preview Attachments…","icon":"$(open-preview)"},{"command":"harnessHub.attachFilesToSideChat","title":"Harness Hub: Attach Files or Folders to Active Side Chat…","icon":"$(attach)"},{"command":"harnessHub.enableLiquidGlass","title":"Harness Hub: Enable Liquid Glass Frosted Translucency & Auto Sunrise/Sunset Themes","icon":"$(color-mode)"},{"command":"harnessHub.reloadWorkbench","title":"Harness Hub: Reload Window to Apply Updates","icon":"$(debug-restart)"}],"menus":{"view/title":[{"command":"harnessHub.refreshSessions","when":"view == harnessHub.sessionsView && harnessHub.isStandaloneWorkspace","group":"navigation"}],"explorer/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"7_modification@97"},{"command":"harnessHub.previewAttachments","when":"resourceScheme == file","group":"7_modification@97"},{"command":"harnessHub.attachFilesToSideChat","when":"resourceScheme == file","group":"7_modification@98"},{"command":"harnessHub.collaborateOnResource","group":"7_modification@99"}],"editor/context":[{"command":"harnessHub.sendSelectionToAi","when":"editorHasSelection","group":"9_cutcopypaste@98"},{"command":"harnessHub.collaborateOnResource","group":"9_cutcopypaste@99"}],"editor/title/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"1_open@98"},{"command":"harnessHub.collaborateOnResource","group":"1_open@99"}]},"keybindings":[{"command":"harnessHub.omniSearch","key":"ctrl+alt+p","mac":"cmd+alt+p"},{"command":"harnessHub.quickSwitch","key":"ctrl+shift+h","mac":"cmd+shift+h"},{"command":"harnessHub.openWelcome","key":"ctrl+alt+h","mac":"cmd+alt+h"},{"command":"harnessHub.sendSelectionToAi","key":"ctrl+alt+k","mac":"cmd+alt+k","when":"editorTextFocus"},{"command":"harnessHub.attachFilesToSideChat","key":"ctrl+alt+a","mac":"cmd+alt+a"},{"command":"harnessHub.sessionsView.focus","key":"ctrl+shift+e","mac":"cmd+shift+e","when":"config.harnessHub.takeOverPrimarySidebar"}],"configuration":{"title":"Multi-Harness Hub","properties":{"harnessHub.showWelcomeOnStartup":{"type":"boolean","default":true,"description":"Automatically show the Nexus Multi-Agent Flight Deck & Global AI Briefing in the center pane when VS Code has zero open code editors."},"harnessHub.customFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Optional extra RSS/Atom feed URLs appended to the Global AI Briefing."},"harnessHub.launchMode":{"type":"string","default":"auto","enum":["auto","extension","terminal","desktop"],"enumDescriptions":["Auto: prefer VS Code Side Chat extension, fall back to integrated CLI terminal or Desktop app.","Extension: open inside VS Code Side Chat extension (fall back to CLI if missing).","Terminal CLI: always launch/resume via agy / codex / claude inside VS Code integrated terminal.","Desktop App: open the vendor's standalone Desktop application."],"description":"Default launch target when switching harnesses or opening a conversation."},"harnessHub.enabledHarnesses":{"type":"array","default":["antigravity","codex","claude"],"items":{"type":"string","enum":["antigravity","codex","claude"]},"description":"Enabled AI harnesses shown in Agent Sessions."},"harnessHub.hideAutomatedReviews":{"type":"boolean","default":true,"description":"Hide automated background Codex review threads (e.g. codex-auto-review / Guardian review) from the conversation list."},"harnessHub.maxSessionsPerHarness":{"type":"number","default":50,"minimum":5,"maximum":200,"description":"Maximum number of recent conversations loaded per harness."},"harnessHub.worktreeSharedPaths":{"type":"array","default":["node_modules",".venv","venv"],"items":{"type":"string"},"scope":"machine","description":"Only these local paths are linked to the original repository. Changes affect both folders. Use [] for no links. Add @orca to trust the repository's Orca shared list. Environment files require explicit opt-in."},"harnessHub.autoPromptReload":{"type":"boolean","default":true,"description":"Automatically pop up a 'Reload Window' confirmation dialog whenever Multi-Harness Hub is updated, deployed via CLI, or MCP / global harness configs are modified."},"harnessHub.autoReaderMode":{"type":"boolean","default":true,"description":"Globally open Markdown (.md) in rendered Reading Mode, HTML (.html/.htm) in Browser Mode, PDF (.pdf) in PDF Preview, and code files in the standard Code Editor across all workspaces and sessions."},"harnessHub.takeOverPrimarySidebar":{"type":"boolean","default":true,"description":"Automatically focus Agent Sessions inside VS Code's primary Explorer sidebar on startup and bind Cmd+Shift+E / Ctrl+Shift+E directly to Agent Sessions."},"harnessHub.autoMountStandaloneWorkspace":{"type":"boolean","default":true,"description":"Automatically mount a neutral standalone scratch workspace (~/.multi-harness-hub/Conversations) when VS Code starts with no folder open so Codex, Antigravity, and Claude Code can send standalone messages and attach files without requiring a project folder."},"harnessHub.autoFollowSystemTheme":{"type":"boolean","default":true,"description":"Automatically follow OS sunrise/sunset appearance (Liquid Glass Light by day, Liquid Glass Dark by night) without IDE restarts."},"harnessHub.finderFileDrops":{"type":"string","scope":"application","enum":["codex","all","off"],"default":"all","enumDescriptions":["Codex Side Chat only","Codex, Claude Code and Antigravity Side Chat","Disable automatic Finder detection"],"description":"With Liquid Glass on macOS, prepare the chat drop area for files dragged directly from Finder. A local helper checks the drag type while a supported panel is visible. Files are read only after you drop them on Hub."}}}}};
 
     }
   },
@@ -28151,6 +28365,250 @@ function reconcileEcosystemDatabases(payload = {}) {
   }
 }
 
+function jsFallbackOmniSearch(payload = {}) {
+  const started = Date.now();
+  const qRaw = String(payload.query || "").trim();
+  const qLow = qRaw.toLowerCase();
+  const reqDomain = String(payload.domain || "all").toLowerCase();
+  const limit = Math.min(100, Math.max(5, Number(payload.limit) || 36));
+  const items = [];
+  const projects = Array.isArray(payload.projects) ? payload.projects : [];
+  const sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+
+  if (reqDomain === "all" || reqDomain === "memory") {
+    for (const p of projects) {
+      if (!p?.path) continue;
+      for (const rel of ["SHARED_MEMORY.md", "CONTEXT.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md"]) {
+        const fp = path.join(p.path, rel);
+        if (!fs.existsSync(fp)) continue;
+        try {
+          const txt = fs.readFileSync(fp, "utf8");
+          const lines = txt.split(/\r?\n/);
+          let bestIdx = 0;
+          let matched = !qLow;
+          if (qLow) {
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i].toLowerCase().includes(qLow)) {
+                bestIdx = i;
+                matched = true;
+                break;
+              }
+            }
+          }
+          if (matched) {
+            items.push({
+              id: `mem:${fp}:${bestIdx + 1}`,
+              domain: "memory",
+              score: qLow ? 82 : 70,
+              title: `${p.name || path.basename(p.path)} · ${rel}`,
+              subtitle: `${p.name || path.basename(p.path)} · L${bestIdx + 1}`,
+              badge: "MEMORY",
+              projectName: p.name || path.basename(p.path),
+              projectPath: p.path,
+              filePath: fp,
+              line: bestIdx + 1,
+              snippet: String(lines[bestIdx] || "").slice(0, 150),
+              previewLines: lines.slice(Math.max(0, bestIdx - 2), bestIdx + 3).map((t, k) => ({
+                line: Math.max(0, bestIdx - 2) + k + 1,
+                text: String(t || "").slice(0, 160),
+                isMatch: Math.max(0, bestIdx - 2) + k === bestIdx,
+              })),
+            });
+          }
+        } catch {}
+      }
+    }
+  }
+
+  if (reqDomain === "all" || reqDomain === "sessions") {
+    for (const s of sessions) {
+      if (!s?.id) continue;
+      const hay = `${s.title || ""} ${s.summary || ""} ${s.projectName || ""}`.toLowerCase();
+      if (!qLow || hay.includes(qLow)) {
+        items.push({
+          id: `sess:${s.harness || "antigravity"}:${s.id}`,
+          domain: "sessions",
+          score: qLow && String(s.title || "").toLowerCase().includes(qLow) ? 95 : 75,
+          title: String(s.title || s.id).slice(0, 96),
+          subtitle: `${s.projectName || "Standalone"} · ${String(s.harness || "antigravity").toUpperCase()}`,
+          badge: String(s.harness || "antigravity").toUpperCase(),
+          harness: s.harness || "antigravity",
+          projectName: s.projectName || "Standalone",
+          projectPath: s.projectPath || "",
+          filePath: s.filePath || "",
+          sessionId: s.id,
+          line: 1,
+          snippet: String(s.summary || s.title || "").slice(0, 150),
+          previewLines: [
+            { line: 1, text: String(s.title || ""), isMatch: true },
+            { line: 2, text: String(s.summary || ""), isMatch: false },
+          ],
+        });
+      }
+    }
+  }
+
+  items.sort((a, b) => b.score - a.score);
+  return {
+    ok: true,
+    engine: "js-fallback",
+    query: qRaw,
+    domain: reqDomain,
+    elapsedMs: Date.now() - started,
+    totalMatched: items.length,
+    counts: {
+      all: items.length,
+      sessions: items.filter((x) => x.domain === "sessions").length,
+      memory: items.filter((x) => x.domain === "memory").length,
+      files: items.filter((x) => x.domain === "files").length,
+      evolution: items.filter((x) => x.domain === "evolution").length,
+    },
+    items: items.slice(0, limit),
+  };
+}
+
+function normalizeRequestedOmniDomain(dom) {
+  const d = String(dom || "all").trim().toLowerCase();
+  if (d === "code" || d === "file" || d === "files") return "files";
+  if (d === "session" || d === "sessions" || d === "chat") return "sessions";
+  if (d === "stem-cell" || d === "evolution" || d === "stem") return "evolution";
+  if (d === "memory" || d === "skills") return "memory";
+  return "all";
+}
+
+function normalizeOmniSearchResult(rawRes) {
+  if (!rawRes || typeof rawRes !== "object" || !rawRes.ok) return rawRes;
+  const rawList = Array.isArray(rawRes.items)
+    ? rawRes.items
+    : Array.isArray(rawRes.hits)
+      ? rawRes.hits
+      : [];
+  const hits = rawList.map((it) => {
+    const rawDom = String(it.domain || "");
+    const uiDom =
+      rawDom === "files"
+        ? "code"
+        : rawDom === "sessions"
+          ? "session"
+          : rawDom === "evolution"
+            ? "stem-cell"
+            : rawDom || "code";
+    const lineNum = Number(it.lineNumber ?? it.line) || 1;
+    return {
+      ...it,
+      domain: uiDom,
+      rawDomain: rawDom,
+      line: lineNum,
+      lineNumber: lineNum,
+    };
+  });
+  const elapsedMs = Number(rawRes.elapsedMs) || 0.25;
+  const isRust = String(rawRes.engine || "").startsWith("rust");
+  return {
+    ...rawRes,
+    engine: isRust ? "rust" : rawRes.engine || "js-fallback",
+    rawEngine: rawRes.engine || "",
+    elapsedMs,
+    elapsedUs: Number(rawRes.elapsedUs) || Math.max(10, Math.round(elapsedMs * 1000)),
+    items: hits,
+    hits,
+  };
+}
+
+function normalizeEvolutionAuditResult(rawAudit, fallbackProjPath = "") {
+  if (!rawAudit || typeof rawAudit !== "object" || !rawAudit.ok) return rawAudit;
+  const pPath = String(rawAudit.projectPath || fallbackProjPath || "");
+  const rawLangs = Array.isArray(rawAudit.languageBreakdown)
+    ? rawAudit.languageBreakdown
+    : Array.isArray(rawAudit.detectedLanguages)
+      ? rawAudit.detectedLanguages
+      : [];
+  const detectedLanguages = rawLangs.map((l) => ({
+    ...l,
+    lines: Number(l.lines) || Math.max(1, Math.round((Number(l.bytes) || 0) / 38)),
+  }));
+  const rawHotspots = Array.isArray(rawAudit.hotspots)
+    ? rawAudit.hotspots
+    : Array.isArray(rawAudit.moduleHotspots)
+      ? rawAudit.moduleHotspots
+      : [];
+  const moduleHotspots = rawHotspots.map((h) => {
+    const relPath = String(h.relPath || h.module || "");
+    const axes = [
+      ["I/O", Number(h.ioPressure) || 0],
+      ["Memory/GC", Number(h.memoryGcPressure) || 0],
+      ["Compute", Number(h.computePressure) || 0],
+      ["Concurrency", Number(h.concurrencyPressure) || 0],
+      ["UI-ABI", Number(h.hostUiCoupling) || 0],
+    ].sort((a, b) => b[1] - a[1]);
+    return {
+      ...h,
+      relPath,
+      filePath: h.filePath || (pPath && relPath ? path.join(pPath, relPath) : relPath),
+      recommendedTarget: h.recommendedTarget || h.recommendedRuntime || "Rust",
+      strategy: h.strategy || h.abiBoundary || "Strangler-Fig",
+      dominantAxis: h.dominantAxis || `${axes[0][0]} (${axes[0][1]})`,
+    };
+  });
+  const stranglerPlan = (Array.isArray(rawAudit.stranglerPlan) ? rawAudit.stranglerPlan : []).map((p, idx) => ({
+    ...p,
+    phase: p.phase || String(idx + 1),
+    title: p.title || p.phase || `Phase ${idx + 1}`,
+    detail: p.detail || p.action || "",
+  }));
+  const sevenTierCascade = (Array.isArray(rawAudit.sevenTierCascade) ? rawAudit.sevenTierCascade : []).map((c) => ({
+    ...c,
+    name: c.name || c.tier || "",
+    role: c.role || c.capability || "",
+  }));
+  const elapsedMs = Number(rawAudit.elapsedMs) || 0.25;
+  return {
+    ...rawAudit,
+    engine: "rust",
+    elapsedMs,
+    elapsedUs: Number(rawAudit.elapsedUs) || Math.max(10, Math.round(elapsedMs * 1000)),
+    detectedLanguages,
+    hostAbiConstraints: Array.isArray(rawAudit.hostConstraints)
+      ? rawAudit.hostConstraints
+      : rawAudit.hostAbiConstraints || [],
+    moduleHotspots,
+    stranglerPlan,
+    sevenTierCascade,
+  };
+}
+
+function omniSearch(payload = {}) {
+  const normPayload = {
+    ...payload,
+    domain: normalizeRequestedOmniDomain(payload.domain),
+  };
+  const addon = loadNativeAddon({ baseHome: normPayload.baseHome || HOME });
+  if (addon && typeof addon.omniSearchJson === "function") {
+    try {
+      const raw = addon.omniSearchJson(JSON.stringify(normPayload));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.ok) return normalizeOmniSearchResult(parsed);
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function analyzeProjectEvolution(payload = {}) {
+  const addon = loadNativeAddon({ baseHome: payload.baseHome || HOME });
+  if (addon && typeof addon.analyzeProjectEvolutionJson === "function") {
+    try {
+      const raw = addon.analyzeProjectEvolutionJson(JSON.stringify(payload || {}));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.ok) return normalizeEvolutionAuditResult(parsed, payload.projectPath);
+      }
+    } catch {}
+  }
+  return null;
+}
+
 // ============================================================================
 // Phase 1: Single Shared Unix Domain Socket `mhh-core` Rust Daemon
 // ============================================================================
@@ -28160,7 +28618,8 @@ function resolveRustDaemonSocketPath(baseHome = HOME) {
 }
 
 // 将通用二进制同步物化到 `~/.multi-harness-hub/bin/`，确保卸载或关闭任一 IDE 后另一端与独立 MCP 仍零依赖常驻工作
-function materializeStandaloneRustBinaries({ searchRoot = "", baseHome = HOME } = {}) {
+function materializeStandaloneRustBinaries(options = {}) {
+  const { searchRoot = "", baseHome = HOME } = options || {};
   const binDir = path.join(baseHome || HOME, ".multi-harness-hub", "bin");
   const exeSuffix = process.platform === "win32" ? ".exe" : "";
   const srcDaemon = resolvePackagedBinary(`mhh-core.bin${exeSuffix}`, { searchRoot, baseHome });
@@ -28168,6 +28627,7 @@ function materializeStandaloneRustBinaries({ searchRoot = "", baseHome = HOME } 
   const dstDaemon = path.join(binDir, `mhh-core${exeSuffix}`);
   const dstNapi = path.join(binDir, "mhh_napi.node");
 
+  let replacedAny = false;
   const copyAtomicIfChanged = (src, dst, mode) => {
     if (!src || !fs.existsSync(src)) return "";
     if (path.resolve(src) === path.resolve(dst)) return dst;
@@ -28187,6 +28647,7 @@ function materializeStandaloneRustBinaries({ searchRoot = "", baseHome = HOME } 
         fs.copyFileSync(src, tmp);
         fs.chmodSync(tmp, mode);
         fs.renameSync(tmp, dst);
+        replacedAny = true;
       } else {
         try {
           fs.chmodSync(dst, mode);
@@ -28200,6 +28661,9 @@ function materializeStandaloneRustBinaries({ searchRoot = "", baseHome = HOME } 
 
   const installedDaemon = copyAtomicIfChanged(srcDaemon, dstDaemon, 0o755);
   copyAtomicIfChanged(srcNapi, dstNapi, 0o644);
+  if (options && typeof options === "object") {
+    options._replacedDaemon = replacedAny;
+  }
   return installedDaemon;
 }
 
@@ -28272,20 +28736,33 @@ async function ensureRustCoreDaemon(options = {}) {
   }
   const baseHome = options.baseHome || process.env.MHH_HOME || HOME;
   const socketPath = options.socketPath || resolveRustDaemonSocketPath(baseHome);
+  const matState = { searchRoot: options.searchRoot || "", baseHome, _replacedDaemon: false };
+  const daemonBinPre = materializeStandaloneRustBinaries(matState);
 
-  try {
-    const alive = await queryRustDaemon("ping", {}, { baseHome, socketPath, timeoutMs: 400 });
-    if (alive && alive.ok) {
-      return { ok: true, reused: true, socketPath, stats: alive };
-    }
-  } catch {}
+  if (!matState._replacedDaemon && !options.forceRestart) {
+    try {
+      const alive = await queryRustDaemon("ping", {}, { baseHome, socketPath, timeoutMs: 400 });
+      if (alive && alive.ok) {
+        return { ok: true, reused: true, socketPath, stats: alive };
+      }
+    } catch {}
+  } else {
+    try {
+      const oldStats = await queryRustDaemon("stats", {}, { baseHome, socketPath, timeoutMs: 260 });
+      if (oldStats?.pid && Number(oldStats.pid) > 1) {
+        try { process.kill(Number(oldStats.pid), "SIGTERM"); } catch {}
+      }
+    } catch {}
+    try { fs.unlinkSync(socketPath); } catch {}
+    await new Promise((r) => setTimeout(r, 45));
+  }
 
   if (_daemonEnsurePromise && !options.socketPath) {
     return _daemonEnsurePromise;
   }
 
   const launchTask = (async () => {
-    const daemonBin = materializeStandaloneRustBinaries({
+    const daemonBin = daemonBinPre || materializeStandaloneRustBinaries({
       searchRoot: options.searchRoot || "",
       baseHome,
     });
@@ -28338,8 +28815,9 @@ async function callRustDaemonWithAutoBoot(method, params = {}, options = {}) {
   const baseHome = options.baseHome || process.env.MHH_HOME || HOME;
   try {
     return await queryRustDaemon(method, params, { ...options, baseHome, timeoutMs: 800 });
-  } catch {
-    const boot = await ensureRustCoreDaemon({ ...options, baseHome });
+  } catch (err) {
+    const isUnknownMethod = /unknown method/i.test(String(err?.message || err));
+    const boot = await ensureRustCoreDaemon({ ...options, baseHome, forceRestart: isUnknownMethod });
     if (!boot?.ok) return null;
     try {
       return await queryRustDaemon(method, params, { ...options, baseHome, timeoutMs: 1200 });
@@ -28386,6 +28864,30 @@ async function reconcileEcosystemDatabasesAsync(payload = {}) {
   return rpcHit && typeof rpcHit === "object" ? rpcHit : { ok: false };
 }
 
+async function omniSearchAsync(payload = {}) {
+  const baseHome = payload.baseHome || HOME;
+  const normPayload = {
+    ...payload,
+    domain: normalizeRequestedOmniDomain(payload.domain),
+  };
+  const syncHit = omniSearch(normPayload);
+  if (syncHit?.ok) return syncHit;
+  const rpcHit = await callRustDaemonWithAutoBoot("omni_search", normPayload, { baseHome });
+  if (rpcHit && typeof rpcHit === "object" && rpcHit.ok) return normalizeOmniSearchResult(rpcHit);
+  return normalizeOmniSearchResult(jsFallbackOmniSearch(normPayload));
+}
+
+async function analyzeProjectEvolutionAsync(payload = {}) {
+  const baseHome = payload.baseHome || HOME;
+  const syncHit = analyzeProjectEvolution(payload);
+  if (syncHit?.ok) return syncHit;
+  const rpcHit = await callRustDaemonWithAutoBoot("analyze_project_evolution", payload, { baseHome });
+  if (rpcHit && typeof rpcHit === "object" && rpcHit.ok) {
+    return normalizeEvolutionAuditResult(rpcHit, payload.projectPath);
+  }
+  return { ok: false, error: "Rust evolution engine unavailable" };
+}
+
 async function getRustEngineTelemetry(baseHome = HOME) {
   const napi = getNativeEngineInfo();
   const socketPath = resolveRustDaemonSocketPath(baseHome);
@@ -28422,11 +28924,15 @@ module.exports = {
   readOrcaDomainSessions,
   readOrcaDomainSessionTurns,
   reconcileEcosystemDatabases,
+  omniSearch,
+  analyzeProjectEvolution,
   collectSubagentPrefixesAsync,
   ecosystemFsPulseAsync,
   readOrcaDomainSessionsAsync,
   readOrcaDomainSessionTurnsAsync,
   reconcileEcosystemDatabasesAsync,
+  omniSearchAsync,
+  analyzeProjectEvolutionAsync,
   resolveRustDaemonSocketPath,
   materializeStandaloneRustBinaries,
   queryRustDaemon,
@@ -40024,8 +40530,20 @@ const BROAD_HOME_DIRS = new Set([
   "workspaces",
   "code",
   "dev",
+  "developer",
   "repos",
   "repositories",
+  "github",
+  "orca",
+  "documents/orca",
+  "documents/orca/projects",
+  "documents/orca/workspaces",
+  "documents/projects",
+  "documents/workspace",
+  "documents/workspaces",
+  "documents/code",
+  "documents/github",
+  "documents/repos",
   "library",
   "library/application support",
   "applications",
@@ -42343,7 +42861,7 @@ class AntigravityProvider extends BaseProvider {
         tokensUsed: 0,
         telemetry: null,
       };
-      const tail = readFileTailUtf8(tLog, 24 * 1024);
+      const tail = readFileTailUtf8(tLog, 96 * 1024);
       if (tail) {
         let prevStepMs = 0;
         let model = "";
@@ -49797,6 +50315,11 @@ class ProviderRegistry {
             projectPath: p.path || s.projectPath || "",
           }))
         ),
+        standaloneSessions: standaloneSessions.map((s) => ({
+          id: s.id,
+          harness: s.harness,
+          title: s.title,
+        })),
       });
       if (rustBridge.isNativeRustLoaded()) {
         try {
