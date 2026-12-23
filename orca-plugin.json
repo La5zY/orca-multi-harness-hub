@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "multi-harness-hub",
   "name": "Multi-Harness Hub",
-  "version": "2.8.13",
+  "version": "2.8.14",
   "description": "Unify Antigravity, OpenAI Codex & Claude Code in one spatial workbench: 3D Pixel Prism project/session tree, real-time Chain-of-Thought, right-edge hover AI Briefing & Papers with Code, natural-language multi-agent orchestration, 7D memory mergers, semantic Office/PDF/Code diff, duplex voice & 42-tool MCP. | 在同一工作台统御三家旗舰 AI 智能体：统一项目与会话树、实时思维链、右缘丝滑悬浮简报与论文导读、会话内自然语言编排、跨模型记忆合并、全格式对比、双工语音与 42 工具 MCP。",
   "author": {
     "name": "La5zY",
