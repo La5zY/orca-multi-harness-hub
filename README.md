@@ -3,7 +3,7 @@
 **Unify Antigravity, OpenAI Codex, and Claude Code into One Symbiotic Spatial Workbench inside Orca.**
 **在 Orca 原生三栏工作台内，将 Antigravity、OpenAI Codex 与 Claude Code 无缝融合为同一套丝滑协同系统。**
 
-[**English**](#why-multi-harness-hub--pain-points-solved) · [**简体中文说明**](#为什么需要-multi-harness-hub解决了哪些核心痛点) · [**Full Chinese Guide (中文专版)**](https://github.com/La5zY/orca-multi-harness-hub/blob/main/docs/README.zh-CN.md) · [**VS Code Companion Extension**](https://github.com/La5zY/multi-harness-hub) · `v2.8.14`
+[**English**](#why-multi-harness-hub--pain-points-solved) · [**简体中文说明**](#为什么需要-multi-harness-hub解决了哪些核心痛点) · [**Full Chinese Guide (中文专版)**](https://github.com/La5zY/orca-multi-harness-hub/blob/main/docs/README.zh-CN.md) · [**VS Code Companion Extension**](https://github.com/La5zY/multi-harness-hub) · `v2.8.15`
 
 ![Multi-Harness Hub Cover — One Project, Three Flagship Harnesses](https://raw.githubusercontent.com/La5zY/orca-multi-harness-hub/main/assets/cover.png)
 

@@ -7,7 +7,7 @@ const __bundleFilename = __fileURLToPath(import.meta.url);
 const __bundleDirname = __path.dirname(__bundleFilename);
 const __MODULES = {
   "orca/host/detachedTurnSupervisor.js": {
-    deps: {"../../src/core/fileStore":"src/core/fileStore.js","../../src/core/fileChangeCache":"src/core/fileChangeCache.js","../../src/core/cliProcesses":"src/core/cliProcesses.js","../../src/core/workspacePaths":"src/core/workspacePaths.js","../../src/core/companionTurnsStore":"src/core/companionTurnsStore.js","../../src/core/promptQueueStore":"src/core/promptQueueStore.js","./orcaSessionHistory":"orca/host/orcaSessionHistory.js"},
+    deps: {"../../src/core/fileStore":"src/core/fileStore.js","../../src/core/fileChangeCache":"src/core/fileChangeCache.js","../../src/core/cliProcesses":"src/core/cliProcesses.js","../../src/core/workspacePaths":"src/core/workspacePaths.js","../../src/core/rustBridge":"src/core/rustBridge.js","../../src/core/companionTurnsStore":"src/core/companionTurnsStore.js","../../src/core/promptQueueStore":"src/core/promptQueueStore.js","./orcaSessionHistory":"orca/host/orcaSessionHistory.js"},
     factory: function (exports, require, module, __filename, __dirname) {
 /**
  * [ZH] 脱离 IDE 生命周期的独立后台对话轮次守护器与磁盘实时流日志（Zero-Drop Detached Turn Supervisor）
@@ -32,6 +32,7 @@ const { atomicWriteTextSync } = require("../../src/core/fileStore");
 const { readFileTailUtf8 } = require("../../src/core/fileChangeCache");
 const { isPidAlive, findBinary } = require("../../src/core/cliProcesses");
 const { HOME } = require("../../src/core/workspacePaths");
+const rustBridge = require("../../src/core/rustBridge");
 
 function resolveStandaloneNodeExecutable() {
   const isIdeHelperBin = (p) => /Visual Studio Code|Code Helper|Cursor\.app|Windsurf\.app|Orca\.app/i.test(String(p || ""));
@@ -467,6 +468,8 @@ function parseCliStreamNdjsonLine(line, acc) {
  */
 function readLiveTurnState(requestId, baseHome = HOME) {
   if (!requestId) return null;
+  const nativeHit = rustBridge.readLiveTurnStateNative(requestId, baseHome);
+  if (nativeHit !== undefined) return nativeHit;
   const fp = resolveLiveTurnStatePath(requestId, baseHome);
   if (!fs.existsSync(fp)) return null;
   try {
@@ -476,15 +479,21 @@ function readLiveTurnState(requestId, baseHome = HOME) {
       const now = Date.now();
       const supAlive = Number(st.supervisorPid) > 1 && isPidAlive(Number(st.supervisorPid));
       const childAlive = Number(st.childPid) > 1 && isPidAlive(Number(st.childPid));
-      const withinStartupGrace = now - (Number(st.startedAtMs) || 0) < STARTUP_PID_GRACE_MS;
+      const abortFp = resolveLiveTurnAbortPath(st.requestId, baseHome);
+      const wasAborted = fs.existsSync(abortFp);
+      const everHadPid = Number(st.supervisorPid) > 1 || Number(st.childPid) > 1;
+      const withinStartupGrace = !everHadPid && !wasAborted && now - (Number(st.startedAtMs) || 0) < STARTUP_PID_GRACE_MS;
       if (!supAlive && !childAlive && !withinStartupGrace) {
         const hasBody = Boolean(st.snapshot?.body && String(st.snapshot.body).trim());
-        const healedPhase = hasBody ? "done" : "error";
+        const healedPhase = wasAborted ? "aborted" : hasBody ? "done" : "error";
         const healedSnap = {
           ...(st.snapshot || {}),
           phase: healedPhase,
-          ...(hasBody ? {} : { error: st.snapshot?.error || "Background turn process exited unexpectedly." }),
+          ...(healedPhase === "error"
+            ? { error: st.snapshot?.error || "Background turn process exited unexpectedly." }
+            : {}),
         };
+        if (wasAborted) unlinkQuiet(abortFp);
         const healed = {
           ...st,
           running: false,
@@ -520,6 +529,8 @@ function unlinkQuiet(p) {
  * [EN] List all active and recently completed detached turn states and prune expired artifacts
  */
 function listLiveTurnStates(baseHome = HOME, { includeRecentDoneMs = RECENT_DONE_RETENTION_MS } = {}) {
+  const nativeList = rustBridge.listLiveTurnStatesNative(baseHome, includeRecentDoneMs);
+  if (Array.isArray(nativeList)) return nativeList;
   const dir = resolveLiveTurnsDir(baseHome);
   if (!fs.existsSync(dir)) return [];
   const now = Date.now();
@@ -556,6 +567,8 @@ function listLiveTurnStates(baseHome = HOME, { includeRecentDoneMs = RECENT_DONE
  * [EN] Find live or just-finished turn state by `requestId` or `sessionKey` for seamless UI re-attachment
  */
 function findLiveTurnState({ requestId = "", sessionKey = "", baseHome = HOME } = {}) {
+  const nativeFound = rustBridge.findLiveTurnStateNative({ requestId, sessionKey, baseHome });
+  if (nativeFound !== undefined) return nativeFound;
   if (requestId) {
     const direct = readLiveTurnState(requestId, baseHome);
     if (direct) return direct;
@@ -577,20 +590,24 @@ function findLiveTurnState({ requestId = "", sessionKey = "", baseHome = HOME } 
  * [ZH] 仅在用户显式点击「停止（■）」时终止指定后台轮次（绝不在 Orca 重启或插件热更新时自动调用）
  * [EN] Explicitly abort a detached turn when the user clicks Stop (`■`)
  */
-function abortDetachedTurn({ requestId = "", sessionKey = "", baseHome = HOME } = {}) {
+function abortDetachedTurn({ requestId = "", sessionKey = "", baseHome = HOME, socketPath = "" } = {}) {
+  const rustAbort = rustBridge.abortDetachedTurnInRust({ requestId, sessionKey, baseHome, socketPath });
   const all = listLiveTurnStates(baseHome, { includeRecentDoneMs: 5000 });
   const targets = all.filter(
     (s) => s.running && ((requestId && s.requestId === requestId) || (sessionKey && s.sessionKey === sessionKey))
   );
-  let abortedCount = 0;
+  let abortedCount = Number(rustAbort?.abortedCount) || 0;
   for (const st of targets) {
-    abortedCount += 1;
+    abortedCount = Math.max(abortedCount, 1);
     try {
       writeJsonFileAtomic(resolveLiveTurnAbortPath(st.requestId, baseHome), { abortedAt: Date.now() });
     } catch {}
+    const isRustSupervisor =
+      Boolean(st.supervisorSharedDaemon) || String(st.supervisorEngine || "").startsWith("rust-");
     const supPid = Number(st.supervisorPid) || 0;
     const childPid = Number(st.childPid) || 0;
-    if (supPid > 1 && isPidAlive(supPid)) {
+    // 严禁向 Rust 督导引擎（`rust-daemon` 或 `rust-standalone`）直接发送无捕获 SIGTERM（其通过 `.abort` 标记与子进程组信号在 <40ms 内自行落盘 `aborted` 并退出）
+    if (!isRustSupervisor && supPid > 1 && isPidAlive(supPid)) {
       try {
         process.kill(supPid, "SIGTERM");
       } catch {}
@@ -615,10 +632,16 @@ function abortDetachedTurn({ requestId = "", sessionKey = "", baseHome = HOME } 
 }
 
 /**
- * [ZH] 启动完全脱离宿主生命周期的独立后台轮次守护进程（`detached: true, stdio: "ignore"`）
- * [EN] Launch an IDE-independent detached turn supervisor process via standalone system Node
+ * [ZH] 启动完全脱离宿主生命周期的后台轮次督导（首选 ~5.6MB 常驻 Rust `mhh-core` 守护线程，0 额外 V8 进程；无原生二进制平台自动回退 Node）
+ * [EN] Launch an IDE-independent detached turn supervisor (primary: resident Rust `mhh-core` daemon thread with 0 extra V8 processes; automatic Node fallback)
  */
-function spawnDetachedTurnSupervisor({ jobSpec, workerScriptPath, baseHome = HOME }) {
+function spawnDetachedTurnSupervisor({
+  jobSpec,
+  workerScriptPath,
+  baseHome = HOME,
+  socketPath = "",
+  allowDaemonInTest = false,
+}) {
   const requestId = String(jobSpec.requestId || "");
   if (!requestId) return { ok: false, error: "Missing requestId for detached turn" };
   const effectiveWorkerScript =
@@ -666,6 +689,51 @@ function spawnDetachedTurnSupervisor({ jobSpec, workerScriptPath, baseHome = HOM
 
   writeJsonFileAtomic(jobPath, { ...jobSpec, baseHome });
   writeJsonFileAtomic(statePath, initialState);
+
+  // 首选路径：交由常驻 Rust `mhh-core` 原生线程督导（节省 ~75MB/轮 V8 进程内存，启动延迟 <0.25ms）
+  const rustStarted = rustBridge.startDetachedTurnInRust({
+    jobPath,
+    baseHome,
+    socketPath,
+    allowDaemonInTest,
+  });
+  if (rustStarted && rustStarted.ok) {
+    const rPid = Number(rustStarted.supervisorPid) || 0;
+    const bootedRustState =
+      rustStarted.state && typeof rustStarted.state === "object"
+        ? rustStarted.state
+        : {
+            ...initialState,
+            supervisorEngine: rustStarted.supervisorEngine || "rust-standalone",
+            supervisorSharedDaemon: Boolean(rustStarted.supervisorSharedDaemon),
+            supervisorPid: rPid,
+            updatedAtMs: Date.now(),
+          };
+    if (!rustStarted.state) {
+      writeJsonFileAtomic(statePath, bootedRustState);
+      if (jobSpec.mode !== "parallelFork" && jobSpec.sourceHarness && jobSpec.sessionId && rPid > 1) {
+        setInspectorLiveRunState(
+          jobSpec.sourceHarness,
+          jobSpec.sessionId,
+          {
+            requestId,
+            ownerPid: rPid,
+            targetHarness: jobSpec.targetHarness,
+            modelLabel: jobSpec.spec?.modelLabel || "",
+            userBody: String(jobSpec.userBody || "").slice(0, 360),
+            startedAtMs: initialState.startedAtMs,
+          },
+          baseHome
+        );
+      }
+    }
+    return {
+      ok: true,
+      supervisorEngine: rustStarted.supervisorEngine || "rust-daemon",
+      supervisorPid: rPid,
+      state: bootedRustState,
+    };
+  }
 
   const nodeBin = resolveStandaloneNodeExecutable();
   const isElectronBin = !/^node(?:\.exe)?$/i.test(path.basename(nodeBin));
@@ -5400,6 +5468,44 @@ function hydrateTruncatedAntigravitySteps(compactFilePath, turns) {
 
   const fullCandidate = path.join(path.dirname(compactFilePath), "transcript_full.jsonl");
   if (!fs.existsSync(fullCandidate) || path.resolve(fullCandidate) === path.resolve(compactFilePath)) {
+    return;
+  }
+
+  // Primary Cutover: 优先调用 Rust `mmap` 零分行分配原位字节扫描器（避免 V8 读入 4MB 字符串再 split 产生 ~14MB 堆垃圾）
+  const wantedIndices = [...new Set([...neededBodySteps.keys(), ...neededThoughtSteps.keys()])];
+  const nativeHydrated = rustBridge.hydrateTruncatedAgySteps(
+    fullCandidate,
+    MAX_FULL_HYDRATE_BYTES,
+    wantedIndices
+  );
+  if (nativeHydrated && typeof nativeHydrated === "object") {
+    for (const [k, rec] of Object.entries(nativeHydrated)) {
+      const stepIdx = Number(k);
+      if (!Number.isInteger(stepIdx) || !rec || typeof rec !== "object") continue;
+      const bodyTarget = neededBodySteps.get(stepIdx);
+      if (bodyTarget && typeof rec.content === "string" && rec.content.trim()) {
+        if (bodyTarget.role === "user") {
+          bodyTarget.body = cleanConversationUserTurn(rec.content);
+          const fullAtts = extractTurnAttachmentsFromRecord("antigravity", rec, rec.content);
+          if (fullAtts.length > (bodyTarget.attachments?.length || 0)) {
+            bodyTarget.attachments = fullAtts;
+          }
+        } else {
+          bodyTarget.body = rec.content.trim();
+        }
+        neededBodySteps.delete(stepIdx);
+      }
+      const thoughtTarget = neededThoughtSteps.get(stepIdx);
+      if (
+        thoughtTarget &&
+        typeof rec.thinking === "string" &&
+        rec.thinking.trim() &&
+        Array.isArray(thoughtTarget.turn.thoughts)
+      ) {
+        thoughtTarget.turn.thoughts[thoughtTarget.idx] = clipThoughtText(rec.thinking);
+        neededThoughtSteps.delete(stepIdx);
+      }
+    }
     return;
   }
 
@@ -14023,7 +14129,7 @@ module.exports = {
   "package.json": {
     deps: {},
     factory: function (exports, require, module, __filename, __dirname) {
-module.exports = {"name":"multi-harness-hub","displayName":"Multi-Harness Hub (Antigravity · Codex · Claude)","description":"Organize Codex, Claude Code and Antigravity chats by project in VS Code. Browse shared files, review changes and carry decisions between assistants.","version":"2.8.14","publisher":"open-harness","license":"MIT","repository":{"type":"git","url":"https://github.com/La5zY/multi-harness-hub.git"},"homepage":"https://github.com/La5zY/multi-harness-hub#readme","bugs":{"url":"https://github.com/La5zY/multi-harness-hub/issues"},"icon":"media/hub-icon.png","galleryBanner":{"color":"#15181e","theme":"dark"},"qna":"marketplace","capabilities":{"untrustedWorkspaces":{"supported":"limited","description":"Local AI CLI execution, MCP server sync, and Git worktree creation require a trusted local workspace."},"virtualWorkspaces":{"supported":false,"description":"Multi-Harness Hub reads local Antigravity, Codex, and Claude Code SQLite/JSONL stores on disk."}},"keywords":["ai","agent","antigravity","codex","claude-code","mcp","harness","workbench","multi-agent","liquid-glass"],"engines":{"vscode":"^1.96.0"},"categories":["AI","Chat","SCM Providers","Themes"],"activationEvents":["onStartupFinished","onView:antigravity.panel","onCustomEditor:antigravity.artifactEditor","onCommand:antigravity.panel.focus","onCommand:antigravity.openConversation","onCommand:antigravity.startNewConversation","onView:harnessHub.sessionsView","onView:harnessHub.sideDropzone.antigravity","onView:harnessHub.sideDropzone.codex","onView:harnessHub.sideDropzone.claude"],"main":"./src/extension.js","scripts":{"build":"node scripts/package-vsix.js","build:rust":"node scripts/build-rust.js","build:orca":"node scripts/build-orca-plugin.js","build:theme":"node scripts/build-theme-plugins.js","deploy:theme":"node scripts/build-theme-plugins.js --install","check:orca":"node scripts/build-orca-plugin.js --check","export:orca-repo":"node scripts/export-orca-standalone-repo.js","deploy:orca":"node orca/prism/installOrcaPrism.js","orca:prism":"node orca/prism/installOrcaPrism.js","test":"node test/hub.test.js","deploy":"node scripts/deploy.js --yes --no-glass --sync-mcp","deploy:cli":"node scripts/deploy.js --cli --no-glass","deploy:glass":"node scripts/deploy.js --yes --with-glass","doctor":"node scripts/deploy.js --doctor","install:local":"bash install.sh --yes","vscode:prepublish":"npm test","vscode:uninstall":"node ./src/uninstall.js","package:marketplace":"node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && npx --yes @vscode/vsce package --out dist/","publish:marketplace":"npx --yes @vscode/vsce publish"},"contributes":{"icons":{"hub-standalone-refresh":{"description":"Refresh sessions in the Hub standalone workspace","default":"refresh"}},"views":{"explorer":[{"type":"webview","id":"harnessHub.sessionsView","name":"Agent Sessions","visibility":"visible"}],"antigravity-sidebar":[{"type":"webview","id":"harnessHub.sideDropzone.antigravity","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasAntigravityExt","visibility":"visible"}],"codexSecondaryViewContainer":[{"type":"webview","id":"harnessHub.sideDropzone.codex","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasCodexExt","visibility":"visible"}],"claude-sidebar-secondary":[{"type":"webview","id":"harnessHub.sideDropzone.claude","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasClaudeExt","visibility":"visible"}]},"customEditors":[{"viewType":"harnessHub.htmlBrowserPreview","displayName":"HTML Browser Mode (Multi-Harness Hub)","selector":[{"filenamePattern":"*.html"},{"filenamePattern":"*.htm"}],"priority":"default"}],"commands":[{"command":"harnessHub.omniSearch","title":"Harness Hub: Omni-Search (Chats, Files & Projects)","icon":"$(search)"},{"command":"harnessHub.openWelcome","title":"Harness Hub: Open AI Briefing & Papers with Code","icon":"$(globe)"},{"command":"harnessHub.orchestrateAgents","title":"Harness Hub: Quick Orchestrate & Omni-Search","icon":"$(sparkle)"},{"command":"harnessHub.quickSwitch","title":"Harness Hub: Switch Flagship Model / Harness"},{"command":"harnessHub.setupWorkbench","title":"Harness Hub: Setup & Environment Check"},{"command":"harnessHub.switchAntigravity","title":"Harness Hub: Switch to Antigravity"},{"command":"harnessHub.switchCodex","title":"Harness Hub: Switch to Codex"},{"command":"harnessHub.switchClaude","title":"Harness Hub: Switch to Claude Code"},{"command":"harnessHub.mergeSessionHistories","title":"Harness Hub: Merge Histories…"},{"command":"harnessHub.viewMergedHistory","title":"Harness Hub: View Merged History"},{"command":"harnessHub.viewMergedMemory","title":"Harness Hub: View Merged Memory"},{"command":"harnessHub.dissolveHistoryGroup","title":"Harness Hub: Dissolve History Group"},{"command":"harnessHub.refreshSessions","title":"Harness Hub: Refresh Projects & Conversations","icon":"$(hub-standalone-refresh)"},{"command":"harnessHub.reviewGitDiff","title":"Harness Hub: Review Current Git Diff with Active AI"},{"command":"harnessHub.sendSelectionToAi","title":"Harness Hub: Annotate Selection & Send to Active AI"},{"command":"harnessHub.collaborateOnResource","title":"Harness Hub: Continue / Handoff / Branch / Analyze with Any Agent…"},{"command":"harnessHub.openProjectMemory","title":"Harness Hub: Open Project Shared Memory (AGENTS · CLAUDE · Sessions)"},{"command":"harnessHub.useAsProject","title":"Harness Hub: Show or Add as Project…","enablement":"isWorkspaceTrusted"},{"command":"harnessHub.newIsolatedWorktree","title":"Harness Hub: New Isolated Agent Worktree"},{"command":"harnessHub.syncMcpAndRules","title":"Harness Hub: Sync MCP Servers & Global Rules"},{"command":"harnessHub.cleanOrphanedRecords","title":"Harness Hub: Clean Orphaned Projects & Sessions"},{"command":"harnessHub.askSideQuestion","title":"Harness Hub: Ask Ephemeral Side Question (/side)"},{"command":"harnessHub.previewAttachments","title":"Harness Hub: Preview Attachments…","icon":"$(open-preview)"},{"command":"harnessHub.attachFilesToSideChat","title":"Harness Hub: Attach Files or Folders to Active Side Chat…","icon":"$(attach)"},{"command":"harnessHub.reloadWorkbench","title":"Harness Hub: Reload Window to Apply Updates","icon":"$(debug-restart)"}],"menus":{"view/title":[{"command":"harnessHub.refreshSessions","when":"view == harnessHub.sessionsView && harnessHub.isStandaloneWorkspace","group":"navigation"}],"explorer/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"7_modification@97"},{"command":"harnessHub.previewAttachments","when":"resourceScheme == file","group":"7_modification@97"},{"command":"harnessHub.attachFilesToSideChat","when":"resourceScheme == file","group":"7_modification@98"},{"command":"harnessHub.collaborateOnResource","group":"7_modification@99"}],"editor/context":[{"command":"harnessHub.sendSelectionToAi","when":"editorHasSelection","group":"9_cutcopypaste@98"},{"command":"harnessHub.collaborateOnResource","group":"9_cutcopypaste@99"}],"editor/title/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"1_open@98"},{"command":"harnessHub.collaborateOnResource","group":"1_open@99"}]},"keybindings":[{"command":"harnessHub.omniSearch","key":"ctrl+alt+p","mac":"cmd+alt+p"},{"command":"harnessHub.quickSwitch","key":"ctrl+shift+h","mac":"cmd+shift+h"},{"command":"harnessHub.openWelcome","key":"ctrl+alt+h","mac":"cmd+alt+h"},{"command":"harnessHub.sendSelectionToAi","key":"ctrl+alt+k","mac":"cmd+alt+k","when":"editorTextFocus"},{"command":"harnessHub.attachFilesToSideChat","key":"ctrl+alt+a","mac":"cmd+alt+a"},{"command":"harnessHub.sessionsView.focus","key":"ctrl+shift+e","mac":"cmd+shift+e","when":"config.harnessHub.takeOverPrimarySidebar"}],"configuration":{"title":"Multi-Harness Hub","properties":{"harnessHub.showWelcomeOnStartup":{"type":"boolean","default":true,"description":"Automatically show the Global AI Briefing & Papers with Code desk in the center pane when VS Code has zero open code editors."},"harnessHub.customFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Optional extra RSS/Atom feed URLs appended to the Global AI Briefing."},"harnessHub.launchMode":{"type":"string","default":"auto","enum":["auto","extension","terminal","desktop"],"enumDescriptions":["Auto: prefer VS Code Side Chat extension, fall back to integrated CLI terminal or Desktop app.","Extension: open inside VS Code Side Chat extension (fall back to CLI if missing).","Terminal CLI: always launch/resume via agy / codex / claude inside VS Code integrated terminal.","Desktop App: open the vendor's standalone Desktop application."],"description":"Default launch target when switching harnesses or opening a conversation."},"harnessHub.enabledHarnesses":{"type":"array","default":["antigravity","codex","claude"],"items":{"type":"string","enum":["antigravity","codex","claude"]},"description":"Enabled AI harnesses shown in Agent Sessions."},"harnessHub.hideAutomatedReviews":{"type":"boolean","default":true,"description":"Hide automated background Codex review threads (e.g. codex-auto-review / Guardian review) from the conversation list."},"harnessHub.maxSessionsPerHarness":{"type":"number","default":50,"minimum":5,"maximum":200,"description":"Maximum number of recent conversations loaded per harness."},"harnessHub.worktreeSharedPaths":{"type":"array","default":["node_modules",".venv","venv"],"items":{"type":"string"},"scope":"machine","description":"Only these local paths are linked to the original repository. Changes affect both folders. Use [] for no links. Add @orca to trust the repository's Orca shared list. Environment files require explicit opt-in."},"harnessHub.autoPromptReload":{"type":"boolean","default":true,"description":"Automatically pop up a 'Reload Window' confirmation dialog whenever Multi-Harness Hub is updated, deployed via CLI, or MCP / global harness configs are modified."},"harnessHub.autoReaderMode":{"type":"boolean","default":true,"description":"Globally open Markdown (.md) in rendered Reading Mode, HTML (.html/.htm) in Browser Mode, PDF (.pdf) in PDF Preview, and code files in the standard Code Editor across all workspaces and sessions."},"harnessHub.takeOverPrimarySidebar":{"type":"boolean","default":true,"description":"Automatically focus Agent Sessions inside VS Code's primary Explorer sidebar on startup and bind Cmd+Shift+E / Ctrl+Shift+E directly to Agent Sessions."},"harnessHub.autoMountStandaloneWorkspace":{"type":"boolean","default":true,"description":"Automatically mount a neutral standalone scratch workspace (~/.multi-harness-hub/Conversations) when VS Code starts with no folder open so Codex, Antigravity, and Claude Code can send standalone messages and attach files without requiring a project folder."},"harnessHub.substackFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Substack handles (e.g. @interconnects or your own Substack handle) or Substack RSS URLs merged into the dedicated Substack section of AI Briefing across VS Code & Orca."},"harnessHub.finderFileDrops":{"type":"string","scope":"application","enum":["codex","all","off"],"default":"all","enumDescriptions":["Codex Side Chat only","Codex, Claude Code and Antigravity Side Chat","Disable automatic Finder detection"],"description":"With Liquid Glass on macOS, prepare the chat drop area for files dragged directly from Finder. A local helper checks the drag type while a supported panel is visible. Files are read only after you drop them on Hub."}}}}};
+module.exports = {"name":"multi-harness-hub","displayName":"Multi-Harness Hub (Antigravity · Codex · Claude)","description":"Organize Codex, Claude Code and Antigravity chats by project in VS Code. Browse shared files, review changes and carry decisions between assistants.","version":"2.8.15","publisher":"open-harness","license":"MIT","repository":{"type":"git","url":"https://github.com/La5zY/multi-harness-hub.git"},"homepage":"https://github.com/La5zY/multi-harness-hub#readme","bugs":{"url":"https://github.com/La5zY/multi-harness-hub/issues"},"icon":"media/hub-icon.png","galleryBanner":{"color":"#15181e","theme":"dark"},"qna":"marketplace","capabilities":{"untrustedWorkspaces":{"supported":"limited","description":"Local AI CLI execution, MCP server sync, and Git worktree creation require a trusted local workspace."},"virtualWorkspaces":{"supported":false,"description":"Multi-Harness Hub reads local Antigravity, Codex, and Claude Code SQLite/JSONL stores on disk."}},"keywords":["ai","agent","antigravity","codex","claude-code","mcp","harness","workbench","multi-agent","liquid-glass"],"engines":{"vscode":"^1.96.0"},"categories":["AI","Chat","SCM Providers","Themes"],"activationEvents":["onStartupFinished","onView:antigravity.panel","onCustomEditor:antigravity.artifactEditor","onCommand:antigravity.panel.focus","onCommand:antigravity.openConversation","onCommand:antigravity.startNewConversation","onView:harnessHub.sessionsView","onView:harnessHub.sideDropzone.antigravity","onView:harnessHub.sideDropzone.codex","onView:harnessHub.sideDropzone.claude"],"main":"./src/extension.js","scripts":{"build":"node scripts/package-vsix.js","build:rust":"node scripts/build-rust.js","build:orca":"node scripts/build-orca-plugin.js","build:theme":"node scripts/build-theme-plugins.js","deploy:theme":"node scripts/build-theme-plugins.js --install","check:orca":"node scripts/build-orca-plugin.js --check","export:orca-repo":"node scripts/export-orca-standalone-repo.js","deploy:orca":"node orca/prism/installOrcaPrism.js","orca:prism":"node orca/prism/installOrcaPrism.js","test":"node test/hub.test.js","deploy":"node scripts/deploy.js --yes --no-glass --sync-mcp","deploy:cli":"node scripts/deploy.js --cli --no-glass","deploy:glass":"node scripts/deploy.js --yes --with-glass","doctor":"node scripts/deploy.js --doctor","install:local":"bash install.sh --yes","vscode:prepublish":"npm test","vscode:uninstall":"node ./src/uninstall.js","package:marketplace":"node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && npx --yes @vscode/vsce package --out dist/","publish:marketplace":"npx --yes @vscode/vsce publish"},"contributes":{"icons":{"hub-standalone-refresh":{"description":"Refresh sessions in the Hub standalone workspace","default":"refresh"}},"views":{"explorer":[{"type":"webview","id":"harnessHub.sessionsView","name":"Agent Sessions","visibility":"visible"}],"antigravity-sidebar":[{"type":"webview","id":"harnessHub.sideDropzone.antigravity","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasAntigravityExt","visibility":"visible"}],"codexSecondaryViewContainer":[{"type":"webview","id":"harnessHub.sideDropzone.codex","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasCodexExt","visibility":"visible"}],"claude-sidebar-secondary":[{"type":"webview","id":"harnessHub.sideDropzone.claude","name":"Side Chat Dropzone Idle","when":"harnessHub.vibrancyCssActive && harnessHub.hasClaudeExt","visibility":"visible"}]},"customEditors":[{"viewType":"harnessHub.htmlBrowserPreview","displayName":"HTML Browser Mode (Multi-Harness Hub)","selector":[{"filenamePattern":"*.html"},{"filenamePattern":"*.htm"}],"priority":"default"}],"commands":[{"command":"harnessHub.omniSearch","title":"Harness Hub: Omni-Search (Chats, Files & Projects)","icon":"$(search)"},{"command":"harnessHub.openWelcome","title":"Harness Hub: Open AI Briefing & Papers with Code","icon":"$(globe)"},{"command":"harnessHub.orchestrateAgents","title":"Harness Hub: Quick Orchestrate & Omni-Search","icon":"$(sparkle)"},{"command":"harnessHub.quickSwitch","title":"Harness Hub: Switch Flagship Model / Harness"},{"command":"harnessHub.setupWorkbench","title":"Harness Hub: Setup & Environment Check"},{"command":"harnessHub.switchAntigravity","title":"Harness Hub: Switch to Antigravity"},{"command":"harnessHub.switchCodex","title":"Harness Hub: Switch to Codex"},{"command":"harnessHub.switchClaude","title":"Harness Hub: Switch to Claude Code"},{"command":"harnessHub.mergeSessionHistories","title":"Harness Hub: Merge Histories…"},{"command":"harnessHub.viewMergedHistory","title":"Harness Hub: View Merged History"},{"command":"harnessHub.viewMergedMemory","title":"Harness Hub: View Merged Memory"},{"command":"harnessHub.dissolveHistoryGroup","title":"Harness Hub: Dissolve History Group"},{"command":"harnessHub.refreshSessions","title":"Harness Hub: Refresh Projects & Conversations","icon":"$(hub-standalone-refresh)"},{"command":"harnessHub.reviewGitDiff","title":"Harness Hub: Review Current Git Diff with Active AI"},{"command":"harnessHub.sendSelectionToAi","title":"Harness Hub: Annotate Selection & Send to Active AI"},{"command":"harnessHub.collaborateOnResource","title":"Harness Hub: Continue / Handoff / Branch / Analyze with Any Agent…"},{"command":"harnessHub.openProjectMemory","title":"Harness Hub: Open Project Shared Memory (AGENTS · CLAUDE · Sessions)"},{"command":"harnessHub.useAsProject","title":"Harness Hub: Show or Add as Project…","enablement":"isWorkspaceTrusted"},{"command":"harnessHub.newIsolatedWorktree","title":"Harness Hub: New Isolated Agent Worktree"},{"command":"harnessHub.syncMcpAndRules","title":"Harness Hub: Sync MCP Servers & Global Rules"},{"command":"harnessHub.cleanOrphanedRecords","title":"Harness Hub: Clean Orphaned Projects & Sessions"},{"command":"harnessHub.askSideQuestion","title":"Harness Hub: Ask Ephemeral Side Question (/side)"},{"command":"harnessHub.previewAttachments","title":"Harness Hub: Preview Attachments…","icon":"$(open-preview)"},{"command":"harnessHub.attachFilesToSideChat","title":"Harness Hub: Attach Files or Folders to Active Side Chat…","icon":"$(attach)"},{"command":"harnessHub.reloadWorkbench","title":"Harness Hub: Reload Window to Apply Updates","icon":"$(debug-restart)"}],"menus":{"view/title":[{"command":"harnessHub.refreshSessions","when":"view == harnessHub.sessionsView && harnessHub.isStandaloneWorkspace","group":"navigation"}],"explorer/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"7_modification@97"},{"command":"harnessHub.previewAttachments","when":"resourceScheme == file","group":"7_modification@97"},{"command":"harnessHub.attachFilesToSideChat","when":"resourceScheme == file","group":"7_modification@98"},{"command":"harnessHub.collaborateOnResource","group":"7_modification@99"}],"editor/context":[{"command":"harnessHub.sendSelectionToAi","when":"editorHasSelection","group":"9_cutcopypaste@98"},{"command":"harnessHub.collaborateOnResource","group":"9_cutcopypaste@99"}],"editor/title/context":[{"command":"harnessHub.useAsProject","when":"resourceScheme == file && isWorkspaceTrusted","group":"1_open@98"},{"command":"harnessHub.collaborateOnResource","group":"1_open@99"}]},"keybindings":[{"command":"harnessHub.omniSearch","key":"ctrl+alt+p","mac":"cmd+alt+p"},{"command":"harnessHub.quickSwitch","key":"ctrl+shift+h","mac":"cmd+shift+h"},{"command":"harnessHub.openWelcome","key":"ctrl+alt+h","mac":"cmd+alt+h"},{"command":"harnessHub.sendSelectionToAi","key":"ctrl+alt+k","mac":"cmd+alt+k","when":"editorTextFocus"},{"command":"harnessHub.attachFilesToSideChat","key":"ctrl+alt+a","mac":"cmd+alt+a"},{"command":"harnessHub.sessionsView.focus","key":"ctrl+shift+e","mac":"cmd+shift+e","when":"config.harnessHub.takeOverPrimarySidebar"}],"configuration":{"title":"Multi-Harness Hub","properties":{"harnessHub.showWelcomeOnStartup":{"type":"boolean","default":true,"description":"Automatically show the Global AI Briefing & Papers with Code desk in the center pane when VS Code has zero open code editors."},"harnessHub.customFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Optional extra RSS/Atom feed URLs appended to the Global AI Briefing."},"harnessHub.launchMode":{"type":"string","default":"auto","enum":["auto","extension","terminal","desktop"],"enumDescriptions":["Auto: prefer VS Code Side Chat extension, fall back to integrated CLI terminal or Desktop app.","Extension: open inside VS Code Side Chat extension (fall back to CLI if missing).","Terminal CLI: always launch/resume via agy / codex / claude inside VS Code integrated terminal.","Desktop App: open the vendor's standalone Desktop application."],"description":"Default launch target when switching harnesses or opening a conversation."},"harnessHub.enabledHarnesses":{"type":"array","default":["antigravity","codex","claude"],"items":{"type":"string","enum":["antigravity","codex","claude"]},"description":"Enabled AI harnesses shown in Agent Sessions."},"harnessHub.hideAutomatedReviews":{"type":"boolean","default":true,"description":"Hide automated background Codex review threads (e.g. codex-auto-review / Guardian review) from the conversation list."},"harnessHub.maxSessionsPerHarness":{"type":"number","default":50,"minimum":5,"maximum":200,"description":"Maximum number of recent conversations loaded per harness."},"harnessHub.worktreeSharedPaths":{"type":"array","default":["node_modules",".venv","venv"],"items":{"type":"string"},"scope":"machine","description":"Only these local paths are linked to the original repository. Changes affect both folders. Use [] for no links. Add @orca to trust the repository's Orca shared list. Environment files require explicit opt-in."},"harnessHub.autoPromptReload":{"type":"boolean","default":true,"description":"Automatically pop up a 'Reload Window' confirmation dialog whenever Multi-Harness Hub is updated, deployed via CLI, or MCP / global harness configs are modified."},"harnessHub.autoReaderMode":{"type":"boolean","default":true,"description":"Globally open Markdown (.md) in rendered Reading Mode, HTML (.html/.htm) in Browser Mode, PDF (.pdf) in PDF Preview, and code files in the standard Code Editor across all workspaces and sessions."},"harnessHub.takeOverPrimarySidebar":{"type":"boolean","default":true,"description":"Automatically focus Agent Sessions inside VS Code's primary Explorer sidebar on startup and bind Cmd+Shift+E / Ctrl+Shift+E directly to Agent Sessions."},"harnessHub.autoMountStandaloneWorkspace":{"type":"boolean","default":true,"description":"Automatically mount a neutral standalone scratch workspace (~/.multi-harness-hub/Conversations) when VS Code starts with no folder open so Codex, Antigravity, and Claude Code can send standalone messages and attach files without requiring a project folder."},"harnessHub.substackFeeds":{"type":"array","default":[],"items":{"type":"string"},"description":"Substack handles (e.g. @interconnects or your own Substack handle) or Substack RSS URLs merged into the dedicated Substack section of AI Briefing across VS Code & Orca."},"harnessHub.finderFileDrops":{"type":"string","scope":"application","enum":["codex","all","off"],"default":"all","enumDescriptions":["Codex Side Chat only","Codex, Claude Code and Antigravity Side Chat","Disable automatic Finder detection"],"description":"With Liquid Glass on macOS, prepare the chat drop area for files dragged directly from Finder. A local helper checks the drag type while a supported panel is visible. Files are read only after you drop them on Hub."}}}}};
 
     }
   },
@@ -34492,7 +34598,7 @@ const { HOME } = require("./workspacePaths");
 let _addonAttempted = false;
 let _nativeAddon = null;
 let _nativeAddonPath = "";
-let _daemonEnsurePromise = null;
+const _daemonEnsureBySocket = new Map();
 const _flockProbeMemo = new Map();
 const _materializedBinMemo = new Map();
 
@@ -34612,17 +34718,26 @@ function collectSubagentPrefixes(baseHome = HOME) {
   }
 }
 
-function decodeAntigravityDbSteps(dbPath) {
-  const addon = loadNativeAddon();
-  if (!addon || typeof addon.decodeAntigravityDbStepsJson !== "function") return null;
-  try {
-    const raw = addon.decodeAntigravityDbStepsJson(String(dbPath || ""));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
+function decodeAntigravityDbSteps(dbPath, options = {}) {
+  const target = String(dbPath || "").trim();
+  if (!target) return null;
+  const addon = loadNativeAddon(options);
+  if (addon && typeof addon.decodeAntigravityDbStepsJson === "function") {
+    try {
+      const raw = addon.decodeAntigravityDbStepsJson(target);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
   }
+  const baseHome = options.baseHome || HOME;
+  if (isLiveDaemonSocketReady(baseHome)) {
+    const rpcHit = queryRustDaemonSync("decode_agy_db", { path: target }, { baseHome, autoBoot: false, timeoutMs: 1400 });
+    return Array.isArray(rpcHit) ? rpcHit : null;
+  }
+  return null;
 }
 
 function diffLineArrays(oldLines, newLines, startLineOld = 1, startLineNew = 1) {
@@ -34650,6 +34765,91 @@ function extractZipXmlEntries(filePath) {
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
+  }
+}
+
+function extractZipXmlEntriesFromBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return null;
+  const addon = loadNativeAddon();
+  if (!addon || typeof addon.extractZipXmlBufferJson !== "function") return null;
+  try {
+    const raw = addon.extractZipXmlBufferJson(buf);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function hydrateTruncatedAgySteps(fullPath, maxBytes = 4 * 1024 * 1024, wantedIndices = [], options = {}) {
+  const target = String(fullPath || "").trim();
+  if (!target || !Array.isArray(wantedIndices) || wantedIndices.length === 0) return null;
+  const addon = loadNativeAddon(options);
+  if (addon && typeof addon.hydrateAgyFullStepsJson === "function") {
+    try {
+      const raw = addon.hydrateAgyFullStepsJson(target, Number(maxBytes) || 4 * 1024 * 1024, JSON.stringify(wantedIndices));
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+  const baseHome = options.baseHome || HOME;
+  if (isLiveDaemonSocketReady(baseHome)) {
+    const rpcHit = queryRustDaemonSync(
+      "hydrate_agy_full_steps",
+      { path: target, maxBytes: Number(maxBytes) || 4 * 1024 * 1024, wantedIndices },
+      { baseHome, autoBoot: false, timeoutMs: 1200 }
+    );
+    return rpcHit && typeof rpcHit === "object" ? rpcHit : null;
+  }
+  return null;
+}
+
+function parseCliStreamLineNative(line) {
+  const addon = loadNativeAddon();
+  if (!addon || typeof addon.parseCliStreamLineJson !== "function") return null;
+  try {
+    const raw = addon.parseCliStreamLineJson(String(line || ""));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLiveTurnStateNative(requestId, baseHome = HOME) {
+  const addon = loadNativeAddon({ baseHome });
+  if (!addon || typeof addon.readLiveTurnStateJson !== "function") return undefined;
+  try {
+    const raw = addon.readLiveTurnStateJson(String(requestId || ""), String(baseHome || HOME));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return undefined;
+  }
+}
+
+function listLiveTurnStatesNative(baseHome = HOME, includeRecentDoneMs = 180_000) {
+  const addon = loadNativeAddon({ baseHome });
+  if (!addon || typeof addon.listLiveTurnStatesJson !== "function") return undefined;
+  try {
+    const raw = addon.listLiveTurnStatesJson(String(baseHome || HOME), Math.max(0, Number(includeRecentDoneMs) || 0));
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function findLiveTurnStateNative({ requestId = "", sessionKey = "", baseHome = HOME } = {}) {
+  const addon = loadNativeAddon({ baseHome });
+  if (!addon || typeof addon.findLiveTurnStateJson !== "function") return undefined;
+  try {
+    const raw = addon.findLiveTurnStateJson(
+      String(requestId || ""),
+      String(sessionKey || ""),
+      String(baseHome || HOME)
+    );
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return undefined;
   }
 }
 
@@ -34687,14 +34887,24 @@ function readOrcaDomainSessions(baseHome = HOME) {
 
 function readOrcaDomainSessionTurns(baseHome = HOME, sessionId = "") {
   const addon = loadNativeAddon({ baseHome });
-  if (!addon || typeof addon.readOrcaDomainSessionTurnsJson !== "function") return [];
-  try {
-    const raw = addon.readOrcaDomainSessionTurnsJson(String(baseHome || HOME), String(sessionId || ""));
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+  if (addon && typeof addon.readOrcaDomainSessionTurnsJson === "function") {
+    try {
+      const raw = addon.readOrcaDomainSessionTurnsJson(String(baseHome || HOME), String(sessionId || ""));
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   }
+  if (isLiveDaemonSocketReady(baseHome)) {
+    const rpcHit = queryRustDaemonSync(
+      "read_orca_domain_turns",
+      { baseHome: String(baseHome || HOME), sessionId: String(sessionId || "") },
+      { baseHome, autoBoot: false, timeoutMs: 1200 }
+    );
+    return Array.isArray(rpcHit) ? rpcHit : [];
+  }
+  return [];
 }
 
 function reconcileEcosystemDatabases(payload = {}) {
@@ -35036,8 +35246,9 @@ function materializeStandaloneRustBinaries(options = {}) {
     try {
       fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
       const srcStat = fs.statSync(src);
+      const existedBefore = fs.existsSync(dst);
       let same = false;
-      if (fs.existsSync(dst)) {
+      if (existedBefore) {
         const dstStat = fs.statSync(dst);
         same = dstStat.size === srcStat.size && Math.abs(dstStat.mtimeMs - srcStat.mtimeMs) < 1;
         if (!same && dstStat.size === srcStat.size) {
@@ -35049,7 +35260,7 @@ function materializeStandaloneRustBinaries(options = {}) {
         fs.copyFileSync(src, tmp);
         fs.chmodSync(tmp, mode);
         fs.renameSync(tmp, dst);
-        replacedAny = true;
+        if (existedBefore) replacedAny = true;
       } else {
         try {
           fs.chmodSync(dst, mode);
@@ -35138,6 +35349,172 @@ function queryRustDaemon(method, params = {}, options = {}) {
   });
 }
 
+function isOsPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 1) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function hasActiveLiveTurnsOnDisk(baseHome = HOME, daemonPid = 0) {
+  const dir = path.join(baseHome || HOME, ".multi-harness-hub", "live-turns");
+  if (!fs.existsSync(dir)) return false;
+  try {
+    for (const fn of fs.readdirSync(dir)) {
+      if (!fn.endsWith(".state.json")) continue;
+      try {
+        const st = JSON.parse(fs.readFileSync(path.join(dir, fn), "utf8"));
+        if (!st || !st.running) continue;
+        const cpid = Number(st.childPid) || 0;
+        const spid = Number(st.supervisorPid) || 0;
+        if (daemonPid > 1 && spid > 1 && spid !== daemonPid) continue;
+        if ((cpid > 1 && isOsPidAlive(cpid)) || (daemonPid > 1 && spid === daemonPid && isOsPidAlive(spid))) {
+          return true;
+        }
+      } catch {}
+    }
+  } catch {}
+  return false;
+}
+
+function queryRustDaemonSync(method, params = {}, options = {}) {
+  if (isRustDisabledByEnv() || process.platform === "win32") return null;
+  const baseHome = options.baseHome || process.env.MHH_HOME || HOME;
+  const socketPath = options.socketPath || resolveRustDaemonSocketPath(baseHome);
+  const timeoutMs = Math.max(150, Number(options.timeoutMs) || 1800);
+  const paramsJson = JSON.stringify(params || {});
+
+  const addon = loadNativeAddon({ baseHome, searchRoot: options.searchRoot || "" });
+  if (addon && typeof addon.callDaemonSyncJson === "function" && fs.existsSync(socketPath)) {
+    try {
+      const rawLine = addon.callDaemonSyncJson(socketPath, String(method), paramsJson, timeoutMs);
+      if (rawLine) {
+        const msg = JSON.parse(rawLine);
+        if (msg && msg.ok) return msg.result;
+        if (!/unknown rpc method/i.test(String(msg?.error || ""))) {
+          return null;
+        }
+      }
+    } catch {}
+  }
+
+  const allowAutoBoot =
+    options.autoBoot !== false && (!process.env.NODE_TEST_CONTEXT || Boolean(options.allowDaemonInTest));
+  if (!fs.existsSync(socketPath) && !allowAutoBoot) return null;
+
+  const daemonBin =
+    materializeStandaloneRustBinaries({ searchRoot: options.searchRoot || "", baseHome }) ||
+    resolvePackagedBinary("mhh-core.bin", { searchRoot: options.searchRoot || "", baseHome });
+  if (!daemonBin || !fs.existsSync(daemonBin)) return null;
+
+  const cliArgs = ["rpc", String(method), "--home", baseHome, "--socket", socketPath];
+  if (options.paramsFile && fs.existsSync(options.paramsFile)) {
+    cliArgs.push("--params-file", options.paramsFile);
+  } else {
+    cliArgs.push("--params", paramsJson);
+  }
+  if (allowAutoBoot) cliArgs.push("--auto-boot");
+
+  try {
+    const out = execFileSync(daemonBin, cliArgs, {
+      encoding: "utf8",
+      timeout: timeoutMs + 900,
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, MHH_HOME: baseHome },
+    });
+    const line = String(out || "").trim();
+    if (!line) return null;
+    const msg = JSON.parse(line);
+    return msg && msg.ok ? msg.result : null;
+  } catch {
+    return null;
+  }
+}
+
+function startDetachedTurnInRust({
+  jobPath,
+  baseHome = HOME,
+  socketPath = "",
+  searchRoot = "",
+  allowDaemonInTest = false,
+} = {}) {
+  if (isRustDisabledByEnv() || process.platform === "win32" || !jobPath || !fs.existsSync(jobPath)) {
+    return null;
+  }
+  const effectiveSock = socketPath || resolveRustDaemonSocketPath(baseHome);
+  const canUseDaemon = !process.env.NODE_TEST_CONTEXT || Boolean(allowDaemonInTest) || fs.existsSync(effectiveSock);
+  if (canUseDaemon) {
+    const rpcRes = queryRustDaemonSync(
+      "turn_start",
+      { jobPath },
+      {
+        baseHome,
+        socketPath: effectiveSock,
+        searchRoot,
+        autoBoot: true,
+        allowDaemonInTest,
+        timeoutMs: 2200,
+      }
+    );
+    if (rpcRes && rpcRes.ok) {
+      return {
+        ok: true,
+        supervisorEngine: "rust-daemon",
+        supervisorSharedDaemon: true,
+        supervisorPid: Number(rpcRes.supervisorPid) || readDaemonPidFromDisk(effectiveSock),
+        state: rpcRes.state || null,
+      };
+    }
+  }
+
+  // 隔离临时目录测试（或共享 UDS 未启用时）：仍使用 ~1.8MB 独立原生 Rust 二进制执行，0 Node V8 进程开销且跑完即退不留孤儿守护进程
+  const daemonBin =
+    materializeStandaloneRustBinaries({ searchRoot, baseHome }) ||
+    resolvePackagedBinary("mhh-core.bin", { searchRoot, baseHome });
+  if (!daemonBin || !fs.existsSync(daemonBin)) return null;
+
+  try {
+    const env = { ...process.env, MHH_HOME: baseHome };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const child = spawn(daemonBin, ["run-turn", jobPath, "--home", baseHome], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env,
+    });
+    if (typeof child.unref === "function") child.unref();
+    return {
+      ok: true,
+      supervisorEngine: "rust-standalone",
+      supervisorSharedDaemon: false,
+      supervisorPid: Number(child.pid) || 0,
+      state: null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function abortDetachedTurnInRust({
+  requestId = "",
+  sessionKey = "",
+  baseHome = HOME,
+  socketPath = "",
+} = {}) {
+  if (isRustDisabledByEnv() || process.platform === "win32") return null;
+  const effectiveSock = socketPath || resolveRustDaemonSocketPath(baseHome);
+  if (!fs.existsSync(effectiveSock)) return null;
+  return queryRustDaemonSync(
+    "turn_abort",
+    { requestId: String(requestId || ""), sessionKey: String(sessionKey || ""), baseHome: String(baseHome || HOME) },
+    { baseHome, socketPath: effectiveSock, autoBoot: false, timeoutMs: 900 }
+  );
+}
+
 function readDaemonPidFromDisk(socketPath) {
   const pidPath = socketPath.replace(/\.sock$/i, ".pid");
   try {
@@ -35193,19 +35570,46 @@ async function ensureRustCoreDaemon(options = {}) {
       if (alive && alive.ok && (!expectedVer || !alive.version || alive.version === expectedVer)) {
         return { ok: true, reused: true, socketPath, stats: alive };
       }
+      const busyNow =
+        Number(alive?.activeTurns) > 0 || hasActiveLiveTurnsOnDisk(baseHome, Number(alive?.pid) || 0);
+      if (busyNow && alive && alive.ok) {
+        return {
+          ok: true,
+          reused: true,
+          deferredUpgradeUntilIdle: true,
+          socketPath,
+          stats: alive,
+          pid: alive.pid,
+        };
+      }
       await terminateDaemonAndWaitRelease(alive?.pid, socketPath);
     } catch {}
   } else {
     let oldPid = 0;
+    let oldStats = null;
     try {
-      const oldStats = await queryRustDaemon("stats", {}, { baseHome, socketPath, timeoutMs: 260 });
+      oldStats = await queryRustDaemon("stats", {}, { baseHome, socketPath, timeoutMs: 260 });
       oldPid = Number(oldStats?.pid) || 0;
     } catch {}
+    const busyNow =
+      Number(oldStats?.activeTurns) > 0 || hasActiveLiveTurnsOnDisk(baseHome, oldPid);
+    if (busyNow && oldStats && oldStats.ok && !options.forceKillActiveTurns) {
+      return {
+        ok: true,
+        reused: true,
+        deferredUpgradeUntilIdle: true,
+        socketPath,
+        stats: oldStats,
+        pid: oldPid,
+      };
+    }
     await terminateDaemonAndWaitRelease(oldPid, socketPath);
   }
 
-  if (_daemonEnsurePromise && !options.socketPath) {
-    return _daemonEnsurePromise;
+  const sockKey = path.resolve(socketPath);
+  const inflightBoot = _daemonEnsureBySocket.get(sockKey);
+  if (inflightBoot && !options.forceRestart) {
+    return inflightBoot;
   }
 
   const launchTask = (async () => {
@@ -35230,10 +35634,10 @@ async function ensureRustCoreDaemon(options = {}) {
       child.unref();
     }
 
-    const deadline = Date.now() + (Number(options.startupTimeoutMs) || 2000);
+    const deadline = Date.now() + (Number(options.startupTimeoutMs) || 3500);
     while (Date.now() < deadline) {
       try {
-        const stats = await queryRustDaemon("stats", {}, { baseHome, socketPath, timeoutMs: 350 });
+        const stats = await queryRustDaemon("stats", {}, { baseHome, socketPath, timeoutMs: 450 });
         if (stats && stats.ok) {
           return {
             ok: true,
@@ -35249,13 +35653,13 @@ async function ensureRustCoreDaemon(options = {}) {
     return { ok: false, reason: "startup-timeout", socketPath };
   })();
 
-  if (!options.socketPath) {
-    _daemonEnsurePromise = launchTask.finally(() => {
-      _daemonEnsurePromise = null;
-    });
-    return _daemonEnsurePromise;
-  }
-  return launchTask;
+  const tracked = launchTask.finally(() => {
+    if (_daemonEnsureBySocket.get(sockKey) === tracked) {
+      _daemonEnsureBySocket.delete(sockKey);
+    }
+  });
+  _daemonEnsureBySocket.set(sockKey, tracked);
+  return tracked;
 }
 
 async function callRustDaemonWithAutoBoot(method, params = {}, options = {}) {
@@ -35450,6 +35854,7 @@ async function getRustEngineTelemetry(baseHome = HOME) {
     daemonRssMB: daemon?.rssMB || 0,
     daemonConnectedClients: daemon?.connectedClients || 0,
     daemonCacheBytes: daemon?.cacheBytes || 0,
+    daemonActiveTurns: daemon?.activeTurns || 0,
   };
 }
 
@@ -35464,6 +35869,12 @@ module.exports = {
   decodeAntigravityDbStepsAsync,
   diffLineArrays,
   extractZipXmlEntries,
+  extractZipXmlEntriesFromBuffer,
+  hydrateTruncatedAgySteps,
+  parseCliStreamLineNative,
+  readLiveTurnStateNative,
+  listLiveTurnStatesNative,
+  findLiveTurnStateNative,
   ecosystemFsPulse,
   inspectAgyDbFirstUserTurn,
   inspectAgyDbFirstUserTurnAsync,
@@ -35484,6 +35895,9 @@ module.exports = {
   resolveRustDaemonSocketPath,
   materializeStandaloneRustBinaries,
   queryRustDaemon,
+  queryRustDaemonSync,
+  startDetachedTurnInRust,
+  abortDetachedTurnInRust,
   ensureRustCoreDaemon,
   getRustEngineTelemetry,
 };
@@ -44878,6 +45292,20 @@ function classifyChangeFile(filePath) {
 // ---------------------------------------------------------------------------
 // 1. 纯 Node 内存级 ZIP 解析器（无需 unzip / 外部包，带防 Zip Bomb 限额）
 // ---------------------------------------------------------------------------
+// 优先走 Rust `libz` 零拷贝 Buffer 解压通道（适用于 PPTX / DOCX / XLSX / ODF / EPUB 全部 XML/XHTML 条目）
+function readZipTextEntriesFromBuffer(buf, filterFn = null) {
+  const nativeMap = rustBridge.extractZipXmlEntriesFromBuffer(buf);
+  if (nativeMap && typeof nativeMap === "object") {
+    const out = new Map();
+    for (const [name, xmlStr] of Object.entries(nativeMap)) {
+      if (filterFn && !filterFn(name)) continue;
+      out.set(name, Buffer.from(String(xmlStr || ""), "utf8"));
+    }
+    return out;
+  }
+  return readZipEntriesFromBuffer(buf, filterFn);
+}
+
 function readZipEntriesFromBuffer(buf, filterFn = null) {
   const out = new Map();
   if (!Buffer.isBuffer(buf) || buf.length < 22 || buf.length > MAX_ARCHIVE_BYTES) return out;
@@ -45002,7 +45430,7 @@ function extractPptxParagraphsFromXml(xmlText) {
 }
 
 function extractPptxSections(buf) {
-  const entries = readZipEntriesFromBuffer(
+  const entries = readZipTextEntriesFromBuffer(
     buf,
     (name) => /^ppt\/(slides\/slide|notesSlides\/notesSlide)\d+\.xml$/i.test(name)
   );
@@ -45055,7 +45483,7 @@ function extractDocxParagraphText(pXml) {
 }
 
 function extractDocxSections(buf) {
-  const entries = readZipEntriesFromBuffer(
+  const entries = readZipTextEntriesFromBuffer(
     buf,
     (name) => name === "word/document.xml" || name === "word/comments.xml" || name === "word/footnotes.xml"
   );
@@ -45132,7 +45560,7 @@ function extractDocxSections(buf) {
 }
 
 function extractXlsxSections(buf) {
-  const entries = readZipEntriesFromBuffer(
+  const entries = readZipTextEntriesFromBuffer(
     buf,
     (name) =>
       name === "xl/workbook.xml" ||
@@ -45225,7 +45653,7 @@ function extractXlsxSections(buf) {
 }
 
 function extractOdfSections(buf, ext) {
-  const entries = readZipEntriesFromBuffer(buf, (name) => name === "content.xml");
+  const entries = readZipTextEntriesFromBuffer(buf, (name) => name === "content.xml");
   const xml = entries.get("content.xml")?.toString("utf8") || "";
   if (!xml) return [];
 
@@ -45526,7 +45954,7 @@ function extractTextutilSectionsFromBuffer(buf, ext) {
 }
 
 function extractEpubSections(buf) {
-  const entries = readZipEntriesFromBuffer(
+  const entries = readZipTextEntriesFromBuffer(
     buf,
     (name) => /\.(?:xhtml|html|htm|opf)$/i.test(name)
   );
