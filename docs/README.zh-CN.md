@@ -1,4 +1,4 @@
-# Multi-Harness Hub for Orca（简体中文完整指南 · v2.8.12）
+# Multi-Harness Hub for Orca（简体中文完整指南 · v2.8.13）
 
 [**← 返回中英双语主页 (README.md)**](../README.md) · [**VS Code 姊妹扩展仓库**](https://github.com/La5zY/multi-harness-hub)
 
